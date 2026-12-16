@@ -4,8 +4,8 @@ from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     SparseVector,
     Prefetch,
-    FusionQuery,
-    Fusion,
+    Rrf,
+    RrfQuery,
     Filter,
     FieldCondition,
     MatchValue,
@@ -15,12 +15,40 @@ from qdrant_client.models import (
 from config.settings import settings
 from src.backend.models.api_schemas import ProductFilters
 from src.backend.services.errors import DependencyUnavailable
-from src.ingestion.embedder import ProductEmbedder
+from src.ingestion.collection import DENSE_VECTOR_NAME, SPARSE_VECTOR_NAME, IncompatibleCollectionError, require_compatible
+from src.ingestion.embedder import DENSE_MODEL_NAME, SPARSE_MODEL_NAME, ProductEmbedder
 from src.backend.observability.tracing import traceable
 
-DENSE_VECTOR_NAME = "dense"
-SPARSE_VECTOR_NAME = "sparse"
+# Reciprocal Rank Fusion: score = sum over methods of 1 / (RRF_K + rank),
+# with rank starting at 1.
 RRF_K = 60
+# Qdrant computes 1 / (k + position) with position starting at 0, and defaults
+# to k=2, so its `k` must be one higher to produce the same scores.
+QDRANT_RRF_K = RRF_K + 1
+# Hits taken from each method before fusion. Must be >= the API's maximum
+# limit (20), and identical on the native and fallback paths.
+CANDIDATE_DEPTH = 20
+
+
+def retrieval_config() -> dict:
+    """Code-level settings that change which products are retrieved. Part of
+    the answer-cache identity (see cache.py)."""
+    return {
+        "dense_model": DENSE_MODEL_NAME,
+        "sparse_model": SPARSE_MODEL_NAME,
+        "sparse_query_encoding": "bm25-query-idf",
+        "rrf_k": RRF_K,
+        "candidate_depth": CANDIDATE_DEPTH,
+    }
+
+
+def rank_fused(results: list[dict], limit: int) -> list[dict]:
+    """Order by score, breaking ties by product ID as a string.
+
+    Ties are common in RRF (rank i in dense only equals rank i in sparse
+    only) and Qdrant returns tied points in an order that varies between
+    identical requests, so both paths apply this same rule."""
+    return sorted(results, key=lambda r: (-r["score"], str(r["id"])))[:limit]
 
 
 def build_product_filter(filters: ProductFilters | None) -> Filter | None:
@@ -39,6 +67,8 @@ def build_product_filter(filters: ProductFilters | None) -> Filter | None:
 
 
 class ProductSearchService:
+    _schema_verified = False
+
     def __init__(self) -> None:
         self.client = AsyncQdrantClient(
             host=settings.QDRANT_HOST,
@@ -51,6 +81,16 @@ class ProductSearchService:
 
     async def close(self) -> None:
         await self.client.close()
+
+    async def _verify_schema(self) -> None:
+        """Checked once per process before the first query: an index without
+        the IDF modifier answers normally but ranks incorrectly."""
+        if self._schema_verified:
+            return
+        require_compatible(
+            settings.COLLECTION_NAME, await self.client.get_collection(settings.COLLECTION_NAME),
+        )
+        self._schema_verified = True
 
     # ── Vector Generation ─────────────────────────────────
     @traceable(name="query_embedding", run_type="chain")
@@ -88,11 +128,10 @@ class ProductSearchService:
             if doc_id not in payloads:
                 payloads[doc_id] = hit["payload"]
 
-        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:limit]
-        return [
-            {"id": doc_id, "score": score, **payloads[doc_id]}
-            for doc_id, score in ranked
-        ]
+        return rank_fused(
+            [{"id": doc_id, "score": score, **payloads[doc_id]} for doc_id, score in scores.items()],
+            limit,
+        )
 
     # ── Native Qdrant RRF (single round trip, default fast path) ──
     @traceable(name="native_rrf_fusion", run_type="retriever")
@@ -107,7 +146,7 @@ class ProductSearchService:
             Prefetch(
                 query=dense_vector,
                 using=DENSE_VECTOR_NAME,
-                limit=20,
+                limit=CANDIDATE_DEPTH,
                 filter=query_filter,
             ),
             Prefetch(
@@ -116,7 +155,7 @@ class ProductSearchService:
                     values=sparse_vector["values"],
                 ),
                 using=SPARSE_VECTOR_NAME,
-                limit=20,
+                limit=CANDIDATE_DEPTH,
                 filter=query_filter,
             ),
         ]
@@ -124,16 +163,18 @@ class ProductSearchService:
         results = await self.client.query_points(
             collection_name=settings.COLLECTION_NAME,
             prefetch=prefetch,
-            query=FusionQuery(fusion=Fusion.RRF),
-            limit=limit,
+            query=RrfQuery(rrf=Rrf(k=QDRANT_RRF_K)),
+            # Fetch every fused candidate so that a tie at the cut-off is
+            # resolved by rank_fused, not by Qdrant's unspecified tie order.
+            limit=len(prefetch) * CANDIDATE_DEPTH,
             with_payload=True,
             query_filter=query_filter,
         )
 
-        return [
-            {"id": hit.id, "score": hit.score, **hit.payload}
-            for hit in results.points
-        ]
+        return rank_fused(
+            [{"id": hit.id, "score": hit.score, **hit.payload} for hit in results.points],
+            limit,
+        )
 
     # ── Dense-only query (fallback path building block) ──────
     @traceable(name="dense_retrieval", run_type="retriever")
@@ -178,8 +219,8 @@ class ProductSearchService:
         query_filter: Filter | None = None,
     ) -> list[dict]:
         dense_hits, sparse_hits = await asyncio.gather(
-            self._dense_query(dense_vector, 20, query_filter),
-            self._sparse_query(sparse_vector, 20, query_filter),
+            self._dense_query(dense_vector, CANDIDATE_DEPTH, query_filter),
+            self._sparse_query(sparse_vector, CANDIDATE_DEPTH, query_filter),
         )
         return self._rrf_fusion(dense_hits, sparse_hits, limit)
 
@@ -190,11 +231,15 @@ class ProductSearchService:
             return await asyncio.wait_for(
                 self._search(query, limit, filters), settings.SEARCH_TIMEOUT_SECONDS,
             )
+        except IncompatibleCollectionError as exc:
+            logger.error(str(exc))
+            raise DependencyUnavailable("Product search service") from exc
         except Exception as exc:
             logger.warning("Product retrieval is unavailable.")
             raise DependencyUnavailable("Product search service") from exc
 
     async def _search(self, query: str, limit: int, filters: ProductFilters | None) -> list[dict]:
+        await self._verify_schema()
         dense_vector, sparse_vector = await self._vectorize_query(query)
         query_filter = build_product_filter(filters)
 

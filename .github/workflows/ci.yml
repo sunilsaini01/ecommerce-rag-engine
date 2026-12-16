@@ -24,20 +24,16 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements-*.txt
 
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
       - name: Validate product catalog (baseline)
-        run: python -m src.ingestion.ingest --data-path data/raw/sample_products.json --catalog-version ci-baseline-39 --validate-only
+        run: python -m src.ingestion.ingest --data-path data/raw/sample_products.json --catalog-version ci-baseline-39 --expect-count 39 --validate-only
 
-      - name: Validate product catalog (100-product stage, if present)
-        run: |
-          if [ -f data/raw/products_100.json ]; then
-            python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version ci-stage-100 --validate-only
-          else
-            echo "data/raw/products_100.json not present in this checkout — skipping."
-          fi
+      - name: Validate product catalog (100-product benchmark)
+        run: python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version ci-stage-100 --expect-count 100 --validate-only
 
       - name: Run unit tests
         run: python -m pytest tests/ -v -m "not integration"
@@ -71,7 +67,7 @@ jobs:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       CATALOG_VERSION: ci-stage-100
       LANGSMITH_TRACING: "false"
-      # 31 benchmark queries + a cache pass exceed the app's 30/min default.
+      # 36 benchmark queries, each sent twice, exceed the app's 30/min default.
       RATE_LIMIT_PER_MINUTE: "240"
     steps:
       - name: Check live evaluation credentials
@@ -96,6 +92,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements-*.txt
 
       - name: Install dependencies
         if: steps.credentials.outputs.available == 'true'
@@ -103,7 +100,7 @@ jobs:
 
       - name: Ingest 100-product catalog
         if: steps.credentials.outputs.available == 'true'
-        run: python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version ci-stage-100 --recreate
+        run: python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version ci-stage-100 --expect-count 100 --recreate
 
       - name: Start backend
         if: steps.credentials.outputs.available == 'true'
@@ -115,12 +112,13 @@ jobs:
           done
           curl --max-time 5 -sf http://localhost:8000/ready
 
-      - name: Run extended evaluation gate (Recall@K, MRR, NDCG, refusal_correct, faithfulness_lexical)
+      - name: Run extended evaluation gate (Recall@K, MRR, NDCG, refusals, answerable queries, filters)
         if: steps.credentials.outputs.available == 'true'
         run: |
           python -m src.evaluation.eval_v2 \
             --ground-truth src/evaluation/ground_truth_100.json \
             --catalog-version ci-stage-100 \
+            --request-interval 10 \
             --gate \
             ${{ (inputs.llm_judge && '--llm-judge') || '' }}
 

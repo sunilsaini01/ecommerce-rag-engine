@@ -686,7 +686,7 @@ def generate_catalog(target: int, seed: int = 42) -> list[dict[str, Any]]:
     needed to reach `target`, in deterministic family order. Raises if
     `target` exceeds baseline + all available generated variants, rather
     than silently duplicating products to pad the count."""
-    baseline = json.loads(BASELINE_PATH.read_text())
+    baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     generated = generate_new_products(seed=seed)
 
     max_possible = len(baseline) + len(generated)

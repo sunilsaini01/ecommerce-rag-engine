@@ -3,6 +3,10 @@ import json
 from src.backend.models.api_schemas import ProductAttributes
 from src.backend.observability.tracing import traceable
 
+# Bump when the context layout below changes: it is part of the answer-cache
+# identity (see cache.py).
+CONTEXT_FORMAT_VERSION = "v2"
+
 
 @traceable(name="context_builder", run_type="tool")
 def build_context(products: list[dict]) -> dict:

@@ -20,8 +20,46 @@
     "value": 0.4,
     "reason": "Intentionally lenient — this is a keyword-overlap heuristic (see README's 'lexical heuristic vs semantic evaluation' distinction), not true faithfulness. A paraphrased-but-correct answer can legitimately score low here, so it is a floor against obvious drift, not a quality target."
   },
-  "_by_level_comment": "Required categories and minimum case counts match the 31-case stage-100 benchmark. Retrieval and refusal floors retain the overall policy per category. Lexical faithfulness remains an overall heuristic; it is undefined for refusal cases. A subset benchmark needs its own threshold configuration.",
+  "answerable_correct": {
+    "value": 1.0,
+    "reason": "Cases with answer_must_include have one unambiguous answer in the catalog. Refusing one, or omitting the stated fact, is a failure even when retrieval found the product."
+  },
+  "filters_satisfied": {
+    "value": 1.0,
+    "reason": "Filters are hard constraints enforced by the database, so a single violating product is a bug."
+  },
+  "_by_level_comment": "Required categories and minimum case counts match the 36-case stage-100 benchmark. Retrieval and refusal floors retain the overall policy per category. Lexical faithfulness remains an overall heuristic; it is undefined for refusal cases. A subset benchmark needs its own threshold configuration.",
   "by_level": {
+    "answerable": {
+      "min_count": 1,
+      "metrics": {
+        "hit_rate_at_k": {
+          "value": 1.0,
+          "reason": "The product is named in the query."
+        },
+        "answerable_correct": {
+          "value": 1.0,
+          "reason": "A direct question about a named product must be answered, not refused."
+        }
+      }
+    },
+    "filtered": {
+      "min_count": 4,
+      "metrics": {
+        "filters_satisfied": {
+          "value": 1.0,
+          "reason": "Every returned product must satisfy every supplied filter."
+        },
+        "hit_rate_at_k": {
+          "value": 1.0,
+          "reason": "Known-match filters must return the expected product, so an empty response cannot pass."
+        },
+        "refusal_correct": {
+          "value": 1.0,
+          "reason": "A filter that no product matches must produce the refusal."
+        }
+      }
+    },
     "exact_lexical": {
       "min_count": 4,
       "metrics": {

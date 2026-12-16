@@ -3,8 +3,6 @@ started — app.state.{search,cache,llm}_service are replaced with mocks
 directly, and the client is used WITHOUT entering the `with` context
 manager so the real `lifespan` (which constructs live clients) never runs."""
 
-import json
-
 import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock
@@ -56,11 +54,10 @@ class TestAskEndpoint:
         app.state.cache_service.set.assert_called_once()
 
     def test_ask_cache_hit_skips_search_and_llm(self, client):
-        cached = json.dumps({
-            "answer": "Cached answer.",
+        app.state.cache_service.lookup.return_value = {
+            "cache_key": "k", "cache_hit": True, "answer": "Cached answer.",
             "retrieved_products": [{"id": "1", "title": "Widget", "category": "Electronics", "price": 9.99, "rrf_score": 0.9}],
-        })
-        app.state.cache_service.lookup.return_value = {"cache_key": "k", "cache_hit": True, "answer": cached}
+        }
 
         response = client.post("/api/v1/ask", json={"q": "widget", "limit": 5})
 

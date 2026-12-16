@@ -8,14 +8,13 @@ The endpoint (`src/backend/api/v1/endpoints.py`) stays a thin HTTP adapter:
 it builds the response envelope from what this function returns.
 """
 
-import json
 import time
 
 from loguru import logger
 
 from src.backend.services.search import ProductSearchService
-from src.backend.services.cache import CacheService
-from src.backend.services.llm import LLMService, NO_MATCH_MESSAGE
+from src.backend.services.cache import CacheService, encode_cached_response
+from src.backend.services.llm import GenerationResult, LLMService, NO_MATCH_MESSAGE
 from src.backend.services.context_builder import build_context
 from src.backend.models.api_schemas import ProductAttributes, ProductFilters
 from src.backend.observability.tracing import traceable, only_fields
@@ -48,22 +47,13 @@ async def run_rag_pipeline(
     if cache_result["cache_hit"]:
         logger.info(f"[CACHE HIT] query='{query}'")
         total_ms = (time.perf_counter() - total_start) * 1000
-        # Cached value is a JSON envelope {"answer": ..., "retrieved_products": [...]}
-        # written below on a cache miss. Older cache entries (pre-dating this
-        # format) or anything unexpected fall back to treating the raw value
-        # as a plain answer string with no product list — never crash on a
-        # cache hit just because the stored shape changed.
-        try:
-            cached_payload = json.loads(cache_result["answer"])
-            cached_answer = cached_payload["answer"]
-            cached_products = cached_payload.get("retrieved_products", [])
-        except (json.JSONDecodeError, TypeError, KeyError):
-            cached_answer = cache_result["answer"]
-            cached_products = []
+        # lookup() only reports a hit for a complete, current-format entry.
+        # Timings always describe this request, never the one that filled
+        # the cache.
         return {
-            "answer": cached_answer,
+            "answer": cache_result["answer"],
             "source": "cache",
-            "retrieved_products": cached_products,
+            "retrieved_products": cache_result["retrieved_products"],
             "timing": {
                 "cache_lookup_ms": round(cache_ms, 2),
                 "search_ms": 0.0,
@@ -98,7 +88,9 @@ async def run_rag_pipeline(
 
     # Step 4: LLM generation
     llm_start = time.perf_counter()
-    answer, generation_ok = await llm_service.generate_answer(query=query, context=context)
+    answer, generation_ok, complete = GenerationResult(
+        *await llm_service.generate_answer(query=query, context=context)
+    )
     llm_ms = (time.perf_counter() - llm_start) * 1000
 
     retrieved_products = [
@@ -113,14 +105,16 @@ async def run_rag_pipeline(
         for r in raw_results
     ]
 
-    # Step 5: Cache write — only cache genuine answers, never a failure message.
+    # Step 5: Cache write — only complete answers, never a failure message or
+    # a truncated generation. The model's own "no match" reply is a complete
+    # answer to this query and context, so it is cached.
     # Caches the full envelope (answer + retrieved_products), not just the
     # answer text, so a cache hit can still report which products backed the
     # answer — needed both for the frontend diagnostics sidebar and for
     # evaluation runs (a cache hit must not silently zero out retrieval
     # metrics just because search was skipped).
-    if generation_ok:
-        cache_payload = json.dumps({"answer": answer, "retrieved_products": retrieved_products})
+    if generation_ok and complete:
+        cache_payload = encode_cached_response(answer, retrieved_products)
         await cache_service.set(cache_result["cache_key"], cache_payload)
         logger.info(f"[CACHE SET] key={cache_result['cache_key']}")
 

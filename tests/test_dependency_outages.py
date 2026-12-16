@@ -13,6 +13,7 @@ from src.backend.services.errors import DependencyUnavailable
 from src.backend.services.llm import LLMService
 from src.backend.services.rag_pipeline import run_rag_pipeline
 from src.backend.services.search import ProductSearchService
+from tests.helpers import collection_info
 
 
 async def stalled(*args, **kwargs):
@@ -27,6 +28,7 @@ def client(monkeypatch):
     monkeypatch.setattr(settings, "READINESS_TIMEOUT_SECONDS", 0.01)
     search, cache, llm = AsyncMock(), AsyncMock(), AsyncMock()
     search.search.return_value = [{"id": "1", "title": "Widget", "price": 10, "score": 1}]
+    search.client.get_collection.return_value = collection_info()
     cache.client.incr.return_value = 1
     cache.lookup.return_value = {"cache_key": "test", "cache_hit": False, "answer": None}
     llm.generate_answer.return_value = ("Answer", True)
@@ -147,6 +149,7 @@ async def test_both_retrieval_paths_failing_maps_to_unavailable():
     service = ProductSearchService.__new__(ProductSearchService)
     service._vectorize_query = AsyncMock(return_value=([1.0], {"indices": [1], "values": [1.0]}))
     service.client = AsyncMock()
+    service.client.get_collection.return_value = collection_info()
     service.client.query_points.side_effect = RuntimeError("Private URL")
     with pytest.raises(DependencyUnavailable) as exc:
         await service.search("widget")
@@ -161,9 +164,9 @@ async def test_llm_overall_deadline(monkeypatch):
     service.client = MagicMock()
     def delayed_completion(prompt):
         time.sleep(0.04)
-        return {"content": "Late answer"}
+        return {"content": "Late answer", "finish_reason": "stop"}
     service._call_groq_sync = delayed_completion
-    _, ok = await service.generate_answer("widget", "context")
+    _, ok, _ = await service.generate_answer("widget", "context")
     assert not ok
 
 
@@ -172,6 +175,6 @@ async def test_missing_key_does_not_prevent_startup(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "")
     service = LLMService()
     assert service.client is None
-    _, ok = await service.generate_answer("widget", "context")
+    _, ok, _ = await service.generate_answer("widget", "context")
     assert not ok
     await service.close()

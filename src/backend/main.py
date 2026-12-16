@@ -10,6 +10,7 @@ from src.backend.services.search import ProductSearchService
 from src.backend.services.cache import CacheService
 from src.backend.services.llm import LLMService
 from src.backend.services.errors import DependencyUnavailable
+from src.ingestion.collection import IncompatibleCollectionError, require_compatible
 from config.settings import settings
 
 
@@ -63,12 +64,21 @@ async def ready(request: Request):
         try:
             result = await asyncio.wait_for(operation(service), settings.READINESS_TIMEOUT_SECONDS)
             return "ok" if result else "unavailable"
+        except IncompatibleCollectionError as exc:
+            logger.error(str(exc))
+            return "incompatible_schema"
         except Exception:
             return "unavailable"
 
+    async def check_catalog(service):
+        require_compatible(
+            settings.COLLECTION_NAME, await service.client.get_collection(settings.COLLECTION_NAME),
+        )
+        return True
+
     redis_status, qdrant_status = await asyncio.gather(
         probe("cache_service", lambda service: service.client.ping()),
-        probe("search_service", lambda service: service.client.get_collection(settings.COLLECTION_NAME)),
+        probe("search_service", check_catalog),
     )
     llm = getattr(request.app.state, "llm_service", None)
     groq_status = "configured" if settings.GROQ_API_KEY and llm is not None and llm.client is not None else "not_configured"

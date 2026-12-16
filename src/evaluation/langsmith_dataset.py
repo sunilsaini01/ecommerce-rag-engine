@@ -45,8 +45,9 @@ def build_examples(ground_truth_path: str) -> list[dict]:
     for case in cases:
         level_name = case.get("level_name", "legacy")
         examples.append({
-            "inputs": {"query": case["query"]},
+            "inputs": {"query": case["query"], **({"filters": case["filters"]} if case.get("filters") else {})},
             "outputs": {
+                "answer_must_include": case.get("answer_must_include", []),
                 "expected_product_ids": case["expected_product_ids"],
                 "reference_answer": case.get("reference_answer", ""),
                 "expected_facts": case.get("expected_facts", case.get("ideal_response_keywords", [])),

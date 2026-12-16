@@ -4,6 +4,7 @@ particular, that a cache HIT still returns the original retrieved_products
 retrieval metrics silently collapse to zero on any cache-warm evaluation
 run — see src/backend/services/rag_pipeline.py)."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -24,13 +25,22 @@ def _mock_services(cache_hit: bool, cached_payload: dict | None = None, search_r
     cache_service.lookup.return_value = {
         "cache_key": "rag:cache:v:v:v:hash",
         "cache_hit": cache_hit,
-        "answer": json.dumps(cached_payload) if cache_hit else None,
+        "answer": cached_payload["answer"] if cache_hit else None,
+        "retrieved_products": cached_payload["retrieved_products"] if cache_hit else [],
     }
 
     llm_service = AsyncMock()
     llm_service.generate_answer.return_value = llm_result
 
     return search_service, cache_service, llm_service
+
+
+@pytest.fixture
+async def real_cache():
+    service = CacheService.__new__(CacheService)
+    service.client = fake_aioredis.FakeRedis(decode_responses=True)
+    yield service
+    await service.close()
 
 
 @pytest.mark.asyncio
@@ -85,18 +95,45 @@ class TestRagPipeline:
         search_service.search.assert_not_called()
         llm_service.generate_answer.assert_not_called()
 
-    async def test_cache_hit_with_legacy_plain_string_value_degrades_gracefully(self):
-        """Before this fix, cache values were plain answer strings. A
-        leftover legacy entry must not crash — it should be treated as the
-        answer with an empty product list."""
-        search_service, cache_service, llm_service = _mock_services(cache_hit=True)
-        cache_service.lookup.return_value["answer"] = "a plain legacy cached answer"
+    @pytest.mark.parametrize("legacy", ["a plain legacy answer", '{"answer": "old", "retrieved_products": []}'])
+    async def test_legacy_entry_is_regenerated_and_overwritten(self, real_cache, legacy):
+        search_service, _, llm_service = _mock_services(cache_hit=False)
+        key = real_cache._generate_key("rag:cache", "widget", 5)
+        await real_cache.set(key, legacy)
 
-        result = await run_rag_pipeline("widget", 5, search_service, cache_service, llm_service)
+        first = await run_rag_pipeline("widget", 5, search_service, real_cache, llm_service)
+        second = await run_rag_pipeline("widget", 5, search_service, real_cache, llm_service)
 
-        assert result["source"] == "cache"
-        assert result["answer"] == "a plain legacy cached answer"
-        assert result["retrieved_products"] == []
+        assert (first["source"], first["answer"]) == ("llm", "An answer.")
+        assert (second["source"], second["answer"]) == ("cache", "An answer.")
+        assert [p["id"] for p in second["retrieved_products"]] == ["1"]
+
+    async def test_cache_hit_reports_its_own_timing_and_no_llm_usage(self, real_cache):
+        search_service, _, llm_service = _mock_services(cache_hit=False)
+
+        async def slow_answer(**kwargs):
+            await asyncio.sleep(0.2)
+            return "An answer.", True
+
+        llm_service.generate_answer.side_effect = slow_answer
+        miss = await run_rag_pipeline("widget", 5, search_service, real_cache, llm_service)
+        hit = await run_rag_pipeline("widget", 5, search_service, real_cache, llm_service)
+
+        assert miss["source"] == "llm" and miss["timing"]["llm_ms"] >= 150
+        assert hit["source"] == "cache"
+        assert hit["timing"]["llm_ms"] == hit["timing"]["search_ms"] == 0.0
+        assert 0 < hit["timing"]["total_ms"] < miss["timing"]["llm_ms"]
+        assert hit["retrieved_products"] == miss["retrieved_products"]
+        llm_service.generate_answer.assert_awaited_once()
+        stored = json.loads(await real_cache.get(real_cache._generate_key("rag:cache", "widget", 5)))
+        assert set(stored) == {"schema_version", "answer", "retrieved_products"}  # no usage, no timings
+
+    async def test_truncated_generation_is_returned_but_not_cached(self, real_cache):
+        search_service, _, llm_service = _mock_services(cache_hit=False, llm_result=("The Widget co", True, False))
+        for _ in range(2):
+            result = await run_rag_pipeline("widget", 5, search_service, real_cache, llm_service)
+            assert (result["source"], result["answer"]) == ("llm", "The Widget co")
+        assert llm_service.generate_answer.await_count == 2
 
     async def test_cache_miss_runs_full_pipeline_and_writes_envelope(self):
         search_service, cache_service, llm_service = _mock_services(cache_hit=False)
