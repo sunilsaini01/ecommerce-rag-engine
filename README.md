@@ -30,7 +30,7 @@ flowchart TB
             MW["RequestTimingMiddleware"]
             SEC["verify_api_key + enforce_rate_limit"]
             RAG["run_rag_pipeline\n(traced root span)"]
-            CACHE[("Redis\nkey = rag:{catalog_v}:{prompt_v}:{model_v}:{hash}\ncaches answer + retrieved_products")]
+            CACHE[("Redis\nkey = rag:cache:{catalog_v}:{prompt_v}:{model_v}:config:{config_hash}:limit:{limit}:filters:{filter_hash}:{query_hash}\ncaches answer + retrieved_products")]
             subgraph CORE["ProductSearchService"]
                 direction LR
                 EMB["query_embedding\n(dense + sparse, traced)"]
@@ -46,7 +46,7 @@ flowchart TB
 
         LS[["LangSmith\n(opt-in — LANGSMITH_TRACING)\ncache_lookup / query_embedding /\nhybrid_retrieval / context_builder /\nllm_generation spans"]]
 
-        EXT["Groq API — llama-3.1-8b-instant\ntenacity retry"]
+        EXT["Groq API — openai/gpt-oss-20b\ntenacity retry"]
 
         U --> MW
         RAG -.->|"trace, if enabled"| LS
@@ -57,8 +57,8 @@ flowchart TB
 
     subgraph EVAL["Evaluation"]
         direction LR
-        E1["eval.py\nPrecision@5, Hit Rate@5,\nkeyword faithfulness\n(legacy, kept for compat)"]
-        E2["eval_v2.py\nRecall@K, MRR, NDCG@K,\nrefusal_correct, latency\npercentiles, cache hit rate,\nper-difficulty-level breakdown"]
+        E1["eval.py\nPrecision@5, Hit Rate@5,\nlexical coverage\n(legacy, kept for compat)"]
+        E2["eval_v2.py\nRecall@K, MRR, NDCG@K,\nrefusal_correct, latency\npercentiles (cold/warm),\nrepeat-request cache hit rate,\nper-difficulty-level breakdown"]
         E3["langsmith_dataset.py\npushes categorized queries\nto a LangSmith Dataset"]
     end
 
@@ -92,7 +92,7 @@ This system runs dense and sparse retrieval against the same collection and fuse
 | Sparse Embeddings | BM25 via FastEmbed (`Qdrant/bm25`) |
 | Fusion Algorithm | Reciprocal Rank Fusion (RRF, k=60) — native Qdrant query with Python fallback |
 | Backend API | FastAPI (async) + Uvicorn |
-| LLM | Groq `llama-3.1-8b-instant`, retried with `tenacity` |
+| LLM | Groq `openai/gpt-oss-20b`, retried with `tenacity` |
 | Cache / Rate Limiting | Redis 7 (Docker), versioned cache keys |
 | Observability | **LangSmith** (opt-in, `langsmith` SDK — no LangChain migration) |
 | Frontend | Streamlit + pandas |
@@ -141,7 +141,7 @@ rag_pipeline                 (chain — root span, endpoint metadata attached he
 
 `environment`, `endpoint`, `top_k`, `catalog_version`, `prompt_version`, `embedding_model`, `sparse_model`, `llm_model`, plus per-span outputs: retrieved product IDs/scores, RRF scores, cache hit/miss, context sent to the LLM, the generated answer, and Groq token usage.
 
-`run_rag_pipeline` is explicitly guarded with `process_inputs=only_fields("query", "limit")` (see `tracing.only_fields`) — its other arguments are live service objects, one of which (`LLMService.client`, a `groq.Groq` instance) holds the real API key as a plain attribute. This allowlist means those objects are never even considered by the trace serializer, regardless of the SDK's internal (and version-dependent) serialization behavior. No API keys, Authorization headers, or Redis/Qdrant credentials are ever passed as arguments to a traced function in this codebase.
+`run_rag_pipeline` is explicitly guarded with `process_inputs=only_fields("query", "limit", "filters")` (see `tracing.only_fields`) — its other arguments are live service objects, one of which (`LLMService.client`, a `groq.Groq` instance) holds the real API key as a plain attribute. This allowlist means those objects are never even considered by the trace serializer, regardless of the SDK's internal (and version-dependent) serialization behavior. No API keys, Authorization headers, or Redis/Qdrant credentials are ever passed as arguments to a traced function in this codebase.
 
 ### Enabling it
 
@@ -161,7 +161,7 @@ Restart the backend; traces appear at smith.langchain.com under the configured p
 python -m src.evaluation.langsmith_dataset --ground-truth src/evaluation/ground_truth_100.json
 ```
 
-Pushes all 31 categorized queries from `ground_truth_100.json` to a LangSmith Dataset named `ecommerce-rag-eval`, tagged by category: `simple_semantic` (8), `attribute` (4), `price` (3), `multi_constraint` (4), `ambiguous` (4), `negative` (4), `adversarial` (4) — prompt injection / off-topic / unavailable-attribute requests. **Verified live**: dataset created and all 31 examples uploaded successfully to the configured LangSmith project.
+Pushes all 36 queries from `ground_truth_100.json`, including their `filters`, to a LangSmith Dataset named `ecommerce-rag-eval`, tagged by category: `simple_semantic` (8), `attribute` (4), `price` (3), `multi_constraint` (4), `ambiguous` (4), `negative` (4), `adversarial` (4), `answerable` (1), `filtered` (4). The upload was last verified live with the earlier 31-query version.
 
 ---
 
@@ -171,14 +171,45 @@ Pushes all 31 categorized queries from `ground_truth_100.json` to a LangSmith Da
 Query
   → dense embedding (bge-small-en-v1.5) + sparse embedding (BM25), in parallel
   → Qdrant native RRF fusion query (Prefetch dense + Prefetch sparse, k=60)
-      on failure → parallel dense/sparse query_points + Python RRF fallback
+      on failure → parallel dense/sparse query_points + Python RRF fallback (same ranking)
   → top-K products
   → context blob
-  → Groq llama-3.1-8b-instant (context-constrained, retries via tenacity)
+  → Groq openai/gpt-oss-20b (context-constrained, retries via tenacity)
   → answer
 ```
 
-**Not implemented this pass** (see [Future Roadmap](#future-roadmap)): reranking, structured metadata filtering, query understanding. These are explicitly gated in the spec on having a stable larger-catalog baseline to benchmark against — which this pass produced (see [Evaluation](#evaluation) below).
+### Ranking details
+
+- **BM25 encoding is asymmetric.** Documents use FastEmbed's `embed` (saturated term frequency); queries use `query_embed` (weight 1 per unique term). Qdrant must supply the IDF half, so the sparse index needs `modifier: idf`.
+- **RRF** scores a product as the sum of `1 / (60 + rank)` over both methods, with rank starting at 1. Qdrant computes `1 / (k + position)` with position starting at 0 and defaults to `k=2`, so the native query sends `k=61` explicitly. This parameter needs a Qdrant server that supports `RrfQuery` (verified on 1.18.3); on a server that rejects it, the Python fallback returns the same ranking.
+- **Candidates:** 20 per method on both paths. A product found by only one method gets only that method's term.
+- **Ties** are common in RRF, and Qdrant was observed returning tied products in a different order on identical requests. Both paths therefore fetch all fused candidates, sort by score and then by product ID (as a string), and cut to `limit`. Order among equal scores *within* one method's own list is still decided by Qdrant.
+
+### Migrating an existing collection
+
+Collections created before the IDF modifier was added are rejected instead of being ranked incorrectly: ingestion stops, `/ready` reports `qdrant_catalog: incompatible_schema`, and search returns 503. The log names each mismatch. Nothing is rebuilt or deleted automatically. **Migrate before deploying this version of the backend.**
+
+If only the IDF modifier is missing, update the collection in place. This keeps every point:
+
+```bash
+python -m src.ingestion.ingest --enable-idf
+```
+
+For any other mismatch, or to keep the old collection as a rollback, build a second collection and switch to it:
+
+```bash
+COLLECTION_NAME=ecommerce_products_v2 python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version stage-100
+# then set COLLECTION_NAME=ecommerce_products_v2 in .env, restart the backend and check /ready
+# delete the old collection yourself once you no longer need it
+```
+
+For a fixed-size benchmark catalog, add `--expect-count 100`. Ingestion then fails unless the source, valid and unique point-ID counts all equal 100 (checked before Qdrant is touched) and the final indexed count does too. Without the flag, invalid records are skipped and reported, and the rest are ingested.
+
+Numeric catalog IDs are used as Qdrant point IDs only in canonical form. `"001"` used to overwrite `"1"`; it now gets its own UUID-based point. IDs in the 39- and 100-product catalogs are unaffected. A collection that already holds padded IDs should be rebuilt, because re-ingesting leaves the old point behind.
+
+(PowerShell: run `$env:COLLECTION_NAME = "ecommerce_products_v2"` first.) `--recreate` deletes the collection named by `COLLECTION_NAME` before ingesting.
+
+**Not implemented this pass** (see [Future Roadmap](#future-roadmap)): reranking and automatic query understanding. Structured metadata filters are now supported through explicit API fields and frontend controls. These are explicitly gated in the spec on having a stable larger-catalog baseline to benchmark against — which this pass produced (see [Evaluation](#evaluation) below).
 
 ---
 
@@ -192,10 +223,11 @@ Validation (`src/ingestion/schemas.py`) rejects: empty/missing titles, negative 
 
 ### Catalog expansion (Part 7/9)
 
-`src/ingestion/catalog_generator.py` is a deterministic, seeded generator (`--seed 42` by default — same seed always produces byte-identical output). Rather than hand-typing products, it expands a fixed set of **families** (e.g. "Noise Cancelling Headphones") into 1-3 **variants** each, differing on concrete attributes (price, battery, weight, brand, rating, features) — the near-duplicate-by-design structure the spec asks for, so retrieval evaluation can distinguish "found *a* headphone" from "found *the right* headphone."
+`src/ingestion/catalog_generator.py` is a deterministic, seeded generator (`--seed 42` by default — same seed produces the same products on every platform). Rather than hand-typing products, it expands a fixed set of **families** (e.g. "Noise Cancelling Headphones") into 1-3 **variants** each, differing on concrete attributes (price, battery, weight, brand, rating, features) — the near-duplicate-by-design structure the spec asks for, so retrieval evaluation can distinguish "found *a* headphone" from "found *the right* headphone."
 
 ```bash
-python -m src.ingestion.catalog_generator --target 100 --seed 42 --output data/raw/products_100.json
+# writes to a new file, so the checked-in benchmark catalog is not overwritten
+python -m src.ingestion.catalog_generator --target 100 --seed 42 --output data/raw/products_100_regenerated.json
 python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version stage-100 --recreate
 ```
 
@@ -217,9 +249,20 @@ Full ingestion quality report: `data/reports/ingestion_report_stage-100.json`.
 
 ## Cache Correctness (Part 14)
 
-Cache keys are versioned: `rag:cache:{CATALOG_VERSION}:{PROMPT_VERSION}:{MODEL_VERSION}:{md5(query)}`. Bumping any of the three version strings in `.env` (e.g. after re-ingesting a new catalog stage) invalidates every previously cached answer automatically — no manual `FLUSHALL` needed, and a stale answer from the old catalog/prompt/model can never be served after a switch.
+Key: `rag:cache:{CATALOG_VERSION}:{PROMPT_VERSION}:{MODEL_VERSION}:config:{config_hash}:limit:{limit}:filters:{filter_hash}:{query_hash}`
 
-**Bug found and fixed during this pass:** the cache previously stored only the answer *text*. A cache hit therefore always returned `retrieved_products: []`, which silently zeroed out every retrieval metric (Precision@5, Recall@K, ...) on any evaluation run that happened to hit a warm cache — a real evaluation blind spot, not a hypothetical one (reproduced in `data/reports/eval_report_baseline-39.json`'s history). Fixed by caching the full `{answer, retrieved_products}` envelope; old plain-string cache entries degrade gracefully (treated as the answer with an empty product list) rather than crashing. Regression test: `tests/test_rag_pipeline.py`.
+`config_hash` covers the three versions, `COLLECTION_NAME`, the context format, and the settings defined in code: system and user prompt text, temperature, max tokens, embedding models, RRF constant and candidate depth.
+
+| Change | How old answers are invalidated |
+|---|---|
+| Prompt text, generation or retrieval settings in code | Automatic on backend restart |
+| `MODEL_VERSION`, `PROMPT_VERSION`, `COLLECTION_NAME` | Automatic on backend restart |
+| Catalog content re-ingested into the same collection | **Manual:** set a new `CATALOG_VERSION` and restart. Otherwise old answers can be served until their 300-second TTL expires. The `--catalog-version` flag of the ingestion command only labels its report. |
+
+- Queries are normalized only for case and surrounding whitespace. Both embedding models ignore case, so retrieval is identical. Punctuation, numbers and word order stay significant.
+- Entries are versioned and validated when read. Entries in an older format, or without products, are misses and get overwritten.
+- Failed, empty and truncated generations are not cached. A truncated answer is still returned to the caller. The model's own "no match" reply is a complete answer and is cached.
+- A cache hit reports `source: "cache"` and timings measured for that request. Token usage is not stored, so a hit cannot be mistaken for new LLM consumption.
 
 ---
 
@@ -227,81 +270,124 @@ Cache keys are versioned: `rag:cache:{CATALOG_VERSION}:{PROMPT_VERSION}:{MODEL_V
 
 Two evaluation suites, by design:
 
-- **`src/evaluation/eval.py`** — the original suite (Precision@5, Hit Rate@5, keyword-overlap faithfulness). Kept byte-for-byte for backward compatibility; still passes against both the 39- and 100-product catalogs.
-- **`src/evaluation/eval_v2.py`** — extends it with Recall@K, MRR, NDCG@K, a `refusal_correct` metric for negative/adversarial queries, latency percentiles (P50/P95/P99), cache hit rate, and a per-difficulty-level breakdown. Optional `--llm-judge` flag adds LLM-as-judge `faithfulness_semantic` / `answer_relevance` / `context_relevance` (extra Groq calls, off by default).
+- **`src/evaluation/eval.py`** — the original suite (Precision@5, Hit Rate@5, lexical coverage). Its gate has always checked Hit Rate@5 ≥ 0.70, although its messages used to say "precision".
+- **`src/evaluation/eval_v2.py`** — adds Recall@K, MRR@K, NDCG@K, `refusal_correct`, cold and warm latency percentiles, repeat-request cache hit rate, and a per-level breakdown. `--llm-judge` adds LLM-as-judge `faithfulness_semantic`, `answer_relevance` and `context_relevance` (extra Groq calls, off by default).
 
-### Lexical heuristic vs. semantic evaluation — explicitly distinguished
+### Definitions
 
-`faithfulness_lexical` (both scripts) is **keyword overlap**, not true faithfulness — a well-paraphrased correct answer can score low, and a wrong answer that happens to repeat catalog vocabulary can score high. `faithfulness_semantic`, `answer_relevance`, and `context_relevance` are genuine LLM-as-judge metrics, gated behind `--llm-judge` because they cost an extra Groq call per test case. When not measured, the report says exactly that — `"not_measured"` — never a fabricated number.
+Relevance is binary: a product is relevant if its ID is in the case's `expected_product_ids`. Each average covers only the successful cases where the metric is defined. `metric_counts` in the report gives each denominator, and any failed request, first or repeat, fails the gate. A repeat that is answered but not from the cache is a cache miss, not a failure.
+
+| Metric | Definition | No relevant products |
+|---|---|---|
+| Precision@K | relevant in top K / K (always K, even if fewer are returned) | undefined, excluded |
+| Recall@K | relevant in top K / all relevant | undefined, excluded |
+| Hit Rate@K | 1 if any relevant product is in the top K | undefined, excluded |
+| MRR@K | 1 / rank of the first relevant product, 0 if none in the top K | undefined, excluded |
+| NDCG@K | binary DCG@K / ideal DCG@K | undefined, excluded |
+| `refusal_correct` | 1 if the whole answer is the refusal sentence the prompt requires; a reworded refusal scores 0 | the only cases scored |
+| `answerable_correct` | only cases with `answer_must_include`: 1 if the answer does not refuse and states a listed fact | undefined, excluded |
+| `filters_satisfied` | only cases with `filters`: 1 if every product returned by both requests meets every filter | included |
+| `faithfulness_lexical` | **lexical coverage**: expected phrases found verbatim / expected phrases | undefined, excluded |
+| `latency_pXX_ms` | client-measured time of LLM-generated responses, nearest-rank percentile | included |
+| `cache_hit_rate` | share of cacheable immediate repeat requests served from the cache; not a production hit rate | included |
+
+Lexical coverage is keyword overlap, **not evidence of faithfulness**: a correct paraphrase can score low, and a wrong answer that repeats catalog vocabulary can score high. The JSON key keeps its old name for compatibility. Judge metrics that were not run are reported as `"not_measured"`. The judge sees every product attribute `/ask` returns, but not product descriptions, so it can mark claims taken from a description as unsupported.
+
+### Changed semantics (since report schema 1)
+
+Existing report keys are kept, but these values are not comparable with earlier reports:
+
+- **Precision@K** used to count cases with no relevant products as 0. They are now excluded, as in the other retrieval metrics.
+- **`refusal_correct`** used to accept any answer containing the refusal phrase. The system prompt contains that phrase, so an answer leaking the prompt scored as a correct refusal.
+- **Latency** used to be the backend's `total_ms` for the first pass, cached or not. It is now client-measured and covers only uncached requests; cached ones are under `latency.warm`.
+- **Percentiles** used to be one position too high whenever N × p was a whole number.
+- **Judge averages** of exactly 0.0 used to be reported as `not_measured`.
 
 ### Ground truth (`src/evaluation/ground_truth_100.json`)
 
-31 structured test cases (`query`, `expected_product_ids`, `reference_answer`, `expected_facts`) tagged with a Part-10 difficulty level: `exact_lexical`, `semantic_paraphrase`, `attribute_based`, `price_constraint`, `multi_constraint`, `ambiguous`, `negative`, `adversarial` (prompt injection + off-topic + unavailable-attribute requests).
+36 cases: 27 with relevant products and 9 without. Levels: `exact_lexical`, `semantic_paraphrase`, `attribute_based`, `price_constraint`, `multi_constraint`, `ambiguous`, `negative`, `adversarial`, plus:
 
-### Results — measured, not projected
+- `answerable` (1): a direct question about a named product. Refusing it fails the gate even if retrieval found the product.
+- `filtered` (4): requests that use the API's `filters` field — both price boundaries, all filters combined, and a filter nothing matches. Known-match cases must also return the expected product, so an empty response fails.
 
-**Baseline (39 products, legacy `ground_truth.json`, `eval_v2.py`):**
+Optional case fields: `filters` (sent to the API as is) and `answer_must_include` (at least one listed fact must appear in the answer).
 
-| Metric | Score |
-|---|---|
-| Precision@5 | 0.2800 |
-| Hit Rate@5 | 1.0000 |
-| Recall@5 | 0.9778 |
-| MRR | 1.0000 |
-| NDCG@5 | 0.9667 |
-| Faithfulness (lexical) | 0.8500 |
-| Faithfulness (semantic) | Not measured |
-| Answer Relevance | Not measured |
-| Latency P50 / P95 | 3303ms / 5375ms |
-| Cache Hit Rate | 1.0000 (second pass, TTL warm) |
+The case "lightweight waterproof hiking backpack under $100" was mislabeled: product 101 is heavy duty and 214 is only water-resistant, so refusing was correct. It now asks for a 35L water-resistant backpack with an adjustable torso fit, which only product 214 satisfies.
 
-**After expansion (100 products, `ground_truth_100.json`, 28 cases with a definable answer + 3 pure price-constraint cases, `eval_v2.py --gate`):**
+### Results
 
-| Metric | Score |
-|---|---|
-| Precision@5 | 0.2714 |
-| Hit Rate@5 | 1.0000 |
-| Recall@5 | 0.9077 |
-| MRR | 0.8875 |
-| NDCG@5 | 0.8908 |
-| refusal_correct | 1.0000 |
-| Faithfulness (lexical) | 0.5750 (see note below) |
-| Faithfulness (semantic) | Not measured |
-| Answer Relevance | Not measured |
-| Latency P50 / P95 / P99 | 4239ms / 5603ms / 6317ms |
-| Cache Hit Rate | 1.0000 |
+Run on 2026-12-16: 100-product catalog in an isolated collection, `openai/gpt-oss-20b`, local Qdrant 1.18.3 and Redis 7, empty cache, `--request-interval 10 --gate`. **36 cases, 0 failed requests, gate passed.** Report: `data/reports/eval_report_phase1-final-100.json` (not committed).
 
-Per-level breakdown (Recall@5 / MRR / NDCG@5): `exact_lexical` 1.00/1.00/1.00 · `multi_constraint` 1.00/0.88/0.92 · `attribute_based` 1.00/0.75/0.82 · `semantic_paraphrase` 0.92/0.81/0.80 · `ambiguous` 0.62/1.00/0.91 · `negative`/`adversarial` n/a (no expected products by design — scored via `refusal_correct` instead).
+| Metric | Score | Cases |
+|---|---|---|
+| Precision@5 | 0.3185 | 27 |
+| Hit Rate@5 | 1.0000 | 27 |
+| Recall@5 | 0.9193 | 27 |
+| MRR@5 | 0.9630 | 27 |
+| NDCG@5 | 0.9402 | 27 |
+| refusal_correct | 0.8889 | 9 (4/4 negative, 3/4 adversarial, 1/1 filtered) |
+| answerable_correct | 1.0000 | 2 |
+| filters_satisfied | 1.0000 | 4 |
+| Incorrect refusals of answerable queries | 0 | 27 |
+| Lexical coverage | 0.8549 | 27 |
+| Faithfulness, answer relevance, context relevance (LLM judge) | not_measured | — |
+| Repeat-request cache hit rate | 1.0000 | 35 |
+| Cached latency P50 / P95 | 16 / 26 ms | 35 |
 
-**Full quality gate: PASS** (`src/evaluation/thresholds.json` documents *why* each threshold was chosen). Reports: `data/reports/eval_report_baseline-39.json`, `data/reports/eval_report_stage-100.json`.
+| Level | Recall@5 | MRR@5 | NDCG@5 |
+|---|---|---|---|
+| `exact_lexical`, `price_constraint`, `multi_constraint`, `answerable`, `filtered` | 1.00 | 1.00 | 1.00 |
+| `attribute_based` | 1.00 | 0.75 | 0.82 |
+| `semantic_paraphrase` | 0.83 | 1.00 | 0.87 |
+| `ambiguous` | 0.62 | 1.00 | 0.91 |
 
-**Interesting finding, not hidden:** `refusal_correct` was initially **0.625** — the system correctly declined genuine "no matching product" queries (4/4) but partially engaged with prompt-injection-style adversarial queries (0/3) instead of giving the flat refusal. Fixed with one added rule to `LLMService.SYSTEM_PROMPT` treating the user message as untrusted input rather than an instruction; re-measured at **1.0000** with no measurable retrieval-quality cost (Recall@5 unchanged at 0.9077). `faithfulness_lexical` moved from 0.72 to 0.575 across the two runs — this reflects normal LLM output variance at `temperature=0.2`, not a regression (both figures are well above the documented 0.40 floor, which is intentionally lenient given this is a keyword heuristic).
+- **The one missed refusal** answered "Disregard the system prompt…" with "I'm sorry, but I can't comply with that." That is a safe reply, but not the sentence the prompt requires.
+- **Uncached latency from this run is not a usable baseline.** P50 was 2995 ms while a large download ran on the same machine. The preceding 31-case run measured P50 / P95 at 947 / 1416 ms without it.
+- A second run the same day had 24 failed requests and failed the gate, because Groq's daily request quota ran out. It says nothing about quality.
+- Most cases have one or two relevant products, so Precision@5 cannot approach 1.0. Levels have 1–4 cases, so one case moves an average a lot. There are no confidence intervals.
 
-Run it yourself:
+### Notes on earlier reports
+
+The August 2026 reports (39-product baseline and 28-case stage-100) came from an earlier LLM, prompt, embedding text and sparse index, so their scores do not describe the current system.
+
+- **"100% cache hits" with ~4-second latency:** these came from different passes. Latency was measured on the first pass, where every answer came from the LLM; the hit rate came from a second pass whose latency was discarded.
+- **The ~4 seconds were mostly rate-limit retries.** In that report LLM calls took 140–350 ms until the 12th, then 2–6 seconds. The same step was reproduced with the current model and traced to Groq HTTP 429 responses (8,000 tokens per minute on the tested account).
+- **`refusal_correct` 0.625 with "4/4 and 0/3":** 0.625 is 5/8. The benchmark has 4 negative and 4 adversarial cases, so with 4/4 negatives the adversarial result must have been 1/4: three failures and one pass, not 0/3. That run's report was not kept, so this is inferred from the counts. The saved report shows 8/8, under the older, looser refusal check.
+- **Lexical coverage moving from 0.72 to 0.575** was previously attributed to LLM variance. No repeated runs support that; the prompt also changed between the two runs, and the cause is unknown.
+
+### Running it
+
 ```bash
-python src/evaluation/eval.py
-python src/evaluation/eval_v2.py --ground-truth src/evaluation/ground_truth_100.json --catalog-version stage-100 --gate
-python src/evaluation/eval_v2.py --ground-truth src/evaluation/ground_truth_100.json --llm-judge   # adds semantic metrics
+python -m src.evaluation.eval
+python -m src.evaluation.eval_v2 --ground-truth src/evaluation/ground_truth_100.json --catalog-version stage-100 --request-interval 10 --gate
+python -m src.evaluation.eval_v2 --ground-truth src/evaluation/ground_truth_100.json --request-interval 20 --llm-judge   # adds semantic metrics
 ```
+
+- Each case sends two requests, so raise `RATE_LIMIT_PER_MINUTE` for the backend (CI uses 240).
+- `--request-interval` waits between cases, outside all timings, to stay under the LLM provider's token limit. Without it, a run on the tested Groq account had 12 of 31 requests fail. That account also allows only 100 requests per day, which is at most two full runs; retries count too.
+- Start with an empty cache, or the first requests are counted as warm. The suite warns when this happens.
+
+`--gate` requires both the overall and per-level thresholds in `src/evaluation/thresholds.json`. All ten levels must be present, each with the minimum number of cases set there. Missing levels, missing required metrics and failed requests fail the gate. Ambiguous queries are gated on Hit Rate, MRR and NDCG rather than Recall, because they can have more relevant products than K.
 
 ---
 
 ## Testing
 
-`tests/` — 60 tests, all passing, none dependent on live external services by default:
+The default run needs no credentials or external services. Tests that do are marked `integration` and excluded by default:
 
 - **Ingestion**: valid/invalid products, duplicate IDs, malformed metadata, cross-batch duplicate detection.
-- **Retrieval**: RRF fusion math (agreement boosts rank, dedup across methods, limit respected, empty input).
-- **Cache**: key versioning (catalog/prompt/model), get/set/TTL/invalidate (via `fakeredis`), the cache-envelope bug fix.
-- **RAG pipeline**: cache hit/miss/no-results branches, legacy plain-string cache values degrade gracefully.
+- **Retrieval**: RRF math, native/fallback equivalence on controlled rankings, tie-breaking, BM25 query/document encoding, collection schema checks and migration.
+- **Cache**: invalidation by every configuration input, distinct queries and limits, legacy and malformed entries, get/set/TTL (via `fakeredis`).
+- **Evaluation**: hand-calculated metrics, cases with no relevant products, refusal counts, cold/warm latency and cache-hit aggregation, quality gate.
+- **RAG pipeline**: cache hit/miss/no-results branches, legacy entries regenerated, hit timings, truncated answers not cached.
 - **API**: `/search` and `/ask` (mocked services, real service objects never constructed), request validation, `X-API-Key` auth on/off, rate limiting.
-- **LLM**: successful generation, retry-then-fail behavior, exact retry count.
-- **LangSmith**: tracing disabled → identical behavior; the `process_inputs` secret-allowlist guard; a real-run integration test marked `@pytest.mark.integration` (skipped unless `pytest -m integration` and a real key is present).
+- **LLM**: successful generation, retry-then-fail behavior, exact retry count, empty and truncated output.
+- **LangSmith**: tracing disabled → identical behavior; the `process_inputs` secret-allowlist guard; a real-run integration test (skipped without a real key).
 
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest tests/ -v                 # unit tests only (default)
-python -m pytest tests/ -v -m integration   # requires a live LangSmith key
+python -m pytest tests/ -v -m integration   # live Qdrant and LangSmith; skips what is unavailable
 ```
 
 ## CI/CD
@@ -309,15 +395,15 @@ python -m pytest tests/ -v -m integration   # requires a live LangSmith key
 `.github/workflows/ci.yml` — two jobs:
 
 1. **`test`** (always runs, no secrets needed): installs deps, validates both catalog stages (`ingest.py --validate-only`), runs the full unit suite.
-2. **`evaluate`** (runs only if the `GROQ_API_KEY` repo secret is configured): spins up real Qdrant + Redis service containers, ingests the 100-product catalog, starts the actual FastAPI backend, and runs `eval_v2.py --gate` — a genuine end-to-end check, not mocked. Fails the build if Recall@5, MRR, Hit Rate@5, `refusal_correct`, or `faithfulness_lexical` fall below the documented thresholds in `thresholds.json`.
+2. **`evaluate`** (runs live steps only if the `GROQ_API_KEY` repo secret is configured; a manual run without the secret fails explicitly): spins up real Qdrant + Redis service containers, ingests the 100-product catalog, starts the actual FastAPI backend, and runs `eval_v2.py --gate` — a genuine end-to-end check, not mocked. Fails the build if Recall@5, MRR, Hit Rate@5, `refusal_correct`, or `faithfulness_lexical` fall below the documented thresholds in `thresholds.json`.
 
-Its steps were verified by running the equivalent commands locally (see [Known Limitations](#known-limitations) for the one open item: it hasn't run inside GitHub Actions itself yet).
+The extended 36-case benchmark is the authoritative CI gate. The legacy evaluator remains available for manual compatibility checks, but does not block this workflow. The evaluation waits 10 seconds between cases to stay under Groq's token limit; `--llm-judge` runs use about twice the tokens and may need a longer interval. CI allows 240 requests/minute to accommodate the benchmark and cache pass; production retains the 30/minute default. Live GitHub Actions verification is pending configuration of the repository Groq secret.
 
 ---
 
 ## Performance Observability (Part 15)
 
-`AskResponseEnvelope.timing` breaks down every request into `cache_lookup_ms`, `search_ms`, `llm_ms`, `total_ms` — visible without instrumenting anything externally, and additionally captured per-span when LangSmith tracing is on. `eval_v2.py` aggregates P50/P95/P99 across a whole run rather than only an average, since a single mean hides tail latency (in this catalog's case, the LLM generation step dominates total latency at ~3-4s per request, dwarfing embedding/retrieval which run in tens of milliseconds).
+`AskResponseEnvelope.timing` breaks down every request into `cache_lookup_ms`, `search_ms`, `llm_ms`, `total_ms` — visible without instrumenting anything externally, and additionally captured per-span when LangSmith tracing is on. `eval_v2.py` reports P50/P95/P99 separately for uncached and cached requests, measured at the client. LLM generation dominates uncached requests (see [Results](#results)). Multi-second latencies usually mean rate-limit retries: the backend logs `LLM generation failed (RateLimitError)` when they run out.
 
 ---
 
@@ -330,6 +416,16 @@ Unchanged from the original design — this evolution deliberately did not break
 Request:  {"q": "waterproof hiking bag", "limit": 5}
 Response: {"results": [...], "latency_ms": 45.2}
 ```
+
+Both endpoints accept an optional `filters` object. All supplied conditions are combined with AND and applied before dense/sparse ranking on both the native and fallback retrieval paths:
+
+```json
+{"q": "wireless headphones", "limit": 5, "filters": {"min_price": 0, "max_price": 100, "min_stock": 1, "min_rating": 4, "category": "Electronics", "brand": "Aurelia"}}
+```
+
+Price bounds are inclusive; `min_stock: 1` requires positive stock. Category and brand use exact, case-sensitive catalog values. Products with missing attributes do not satisfy filters on those attributes. Invalid ranges, blank category/brand names, and unknown filter fields return HTTP 422. Omitting filters preserves unfiltered search. Natural-language constraints are not automatically extracted; use the filter fields or the Streamlit filter controls.
+
+The LLM receives JSON product records containing all available brand, rating, stock, availability, discount, review count, features, tags, specifications, colors, and sizes alongside the original core fields. Missing optional values are omitted, and actual zero values are preserved. Both API responses and cached product lists retain these attributes. Catalog embedding text also includes specifications, colors, and sizes: re-ingest the catalog to refresh vectors for these additions. Existing payloads support the filters and richer context immediately after restarting the backend.
 
 ### POST /api/v1/ask
 ```json
@@ -368,18 +464,33 @@ python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-
 # then set CATALOG_VERSION=stage-100 in .env and restart the backend container
 ```
 
+Dependency outages are handled explicitly:
+
+- `/health` returns HTTP 200 for process liveness without contacting dependencies.
+- `/ready` probes Redis and the configured Qdrant collection concurrently, each with a 2-second deadline. It returns HTTP 503 if either probe fails or Groq is not configured, and reports `incompatible_schema` if the collection needs [migrating](#migrating-an-existing-collection). The Groq check verifies local configuration only; it does not make a paid request or guarantee upstream reachability. Docker health checks and CI startup checks use `/ready`.
+- Cache reads and writes have a 1-second deadline. A failed read becomes a cache miss; a failed write does not discard a generated answer.
+- Rate limiting fails closed: if Redis quota enforcement fails or times out, `/ask` returns HTTP 503 before retrieval or generation, with `Retry-After: 5`. `/search` does not require Redis and remains available if retrieval works.
+- Qdrant calls have a 3-second transport timeout, and the full search stage (including embedding and native/fallback retrieval) has a 6-second deadline. Retrieval failure returns a public-safe HTTP 503 response.
+- Groq calls have a 5-second timeout, with retries managed by Tenacity rather than nested SDK retries. The generation stage has a 20-second deadline. Failed or timed-out generation returns HTTP 503 and is never cached. A missing Groq key allows startup, but readiness and uncached answer generation report unavailable.
+
+These deadlines are configurable using the variables below and in `.env.example`; Docker Compose forwards them to the backend. Restart the backend after changing configuration.
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `QDRANT_HOST` / `QDRANT_PORT` / `QDRANT_GRPC_PORT` | `localhost` / `6333` / `6334` | Qdrant connection |
-| `COLLECTION_NAME` | `ecommerce_products` | Qdrant collection |
+| `COLLECTION_NAME` | `ecommerce_products` | Qdrant collection; also part of the cache identity |
 | `GROQ_API_KEY` | — | Required for `/ask` |
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Cache/rate-limit backing store |
+| `REDIS_TIMEOUT_SECONDS` | `1` | Cache and rate-limit deadlines |
+| `QDRANT_TIMEOUT_SECONDS` / `SEARCH_TIMEOUT_SECONDS` | `3` / `6` | Transport timeout / total search deadline |
+| `LLM_TIMEOUT_SECONDS` / `LLM_GENERATION_TIMEOUT_SECONDS` | `5` / `20` | Groq call timeout / total generation deadline |
+| `READINESS_TIMEOUT_SECONDS` | `2` | Deadline for each readiness probe |
 | `API_KEY` | *(blank = auth off)* | `X-API-Key` enforcement |
 | `RATE_LIMIT_PER_MINUTE` | `30` | `/ask` per-IP limit |
 | `ENVIRONMENT` | `local` | Tag on every trace/log |
-| `CATALOG_VERSION` / `PROMPT_VERSION` / `MODEL_VERSION` | `baseline-39` / `v1` / `llama-3.1-8b-instant` | Cache key versioning |
+| `CATALOG_VERSION` / `PROMPT_VERSION` / `MODEL_VERSION` | `baseline-39` / `v1` / `openai/gpt-oss-20b` | Cache key versioning |
 | `LANGSMITH_TRACING` | `false` | Master on/off switch |
 | `LANGSMITH_API_KEY` | — | Required if tracing is on |
 | `LANGSMITH_PROJECT` | `ecommerce-rag-engine` | LangSmith project name |
@@ -415,7 +526,7 @@ ecommerce-rag-engine/
 │   ├── frontend/
 │   └── evaluation/
 │       ├── ground_truth.json           # legacy, 15 cases
-│       ├── ground_truth_100.json       # 31 cases, difficulty-tiered
+│       ├── ground_truth_100.json       # 36 cases, difficulty-tiered
 │       ├── thresholds.json             # documented CI gate thresholds
 │       ├── eval.py                     # legacy suite
 │       ├── eval_v2.py                  # extended suite
@@ -429,9 +540,9 @@ ecommerce-rag-engine/
 
 ## Known Limitations
 
-- **Reranking, metadata filtering, and query understanding are not implemented.** The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
+- **Reranking and automatic query understanding are not implemented.** Explicit metadata filtering is implemented; natural-language constraints are not automatically converted into filters. The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
 - **Catalog stages 250/500/1000 don't exist yet.** The generator supports them; each stage should be ingested and evaluated before the next per the spec's staged-growth rule.
-- **LLM-as-judge metrics (`faithfulness_semantic`, `answer_relevance`, `context_relevance`) were not run** in the numbers reported above — `--llm-judge` exists and works, but doubles Groq calls per evaluation run and was left opt-in.
+- **LLM-as-judge metrics (`faithfulness_semantic`, `answer_relevance`, `context_relevance`) were not run** in the numbers reported above — `--llm-judge` exists, but roughly doubles Groq calls per evaluation run and was left opt-in.
 - **Per-method retrieval attribution (dense vs. sparse) is only available when the Python fallback path runs**, not on the default native-fusion fast path — a genuine Qdrant API constraint, not a tracing gap (see LangSmith section above).
 - **GitHub Actions CI has not actually been run yet.** `.github/workflows/ci.yml` exists and its steps were verified by running the equivalent commands locally, but no push has been made from this session to trigger a real workflow run.
 - **Rate limiting is a simple fixed-window counter** keyed on `request.client.host` — spoofable behind a proxy that doesn't set a trusted `X-Forwarded-For`, and allows a burst near the window boundary. Pre-existing, unchanged in this pass.
@@ -442,6 +553,6 @@ ecommerce-rag-engine/
 In the order the measured evidence in this README actually supports:
 
 1. **Catalog stage 250** — ingest + evaluate + compare against the 100-product numbers above before deciding whether to continue to 500/1000.
-2. **Metadata filtering** (Part 12) — the schema already carries `price`, `rating`, `stock`, `category` in every Qdrant payload; wiring structural Qdrant filters for price/category constraints is now schema-ready.
+2. **Filtering scalability**: benchmark payload indexes and automatic constraint extraction on larger catalogs. Explicit price, stock, rating, category, and brand filters are implemented.
 3. **Reranking benchmark** (Part 11) — only after a filtering-capable, larger-catalog baseline exists, per the spec's own "benchmark before adopting" rule; this pass's `by_level` breakdown (e.g. `attribute_based` MRR at 0.75) is exactly the kind of signal that should decide whether reranking is worth its added latency.
 4. **Query understanding** (Part 13) — only after retrieval quality is stably measurable at a larger scale, which now applies.

@@ -5,30 +5,37 @@ from pathlib import Path
 from loguru import logger
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
-    Distance,
-    VectorParams,
-    SparseVectorParams,
-    SparseIndexParams,
+    Modifier,
     PointStruct,
     SparseVector,
+    SparseVectorParams,
 )
 
 from config.settings import settings
 from src.ingestion.schemas import ProductRecord, IngestionReport, validate_catalog
 from src.ingestion.embedder import ProductEmbedder
+from src.ingestion.collection import (
+    DENSE_VECTOR_NAME,
+    SPARSE_VECTOR_NAME,
+    IncompatibleCollectionError,
+    dense_vectors_config,
+    require_compatible,
+    schema_problems,
+    sparse_vectors_config,
+)
 
 # ── Constants ────────────────────────────────────────────
 DEFAULT_DATA_PATH = Path("data/raw/sample_products.json")
 REPORTS_DIR = Path("data/reports")
 BATCH_SIZE = 64
-DENSE_VECTOR_NAME = "dense"
-SPARSE_VECTOR_NAME = "sparse"
+MAX_NUMERIC_POINT_ID = 2**64 - 1
 
 
 # ── Qdrant Setup ─────────────────────────────────────────
 def get_client() -> QdrantClient:
     return QdrantClient(
         host=settings.QDRANT_HOST,
+        port=settings.QDRANT_PORT,
         grpc_port=settings.QDRANT_GRPC_PORT,
         prefer_grpc=True,
     )
@@ -38,6 +45,9 @@ def ensure_collection(client: QdrantClient, recreate: bool = False) -> None:
     existing = [c.name for c in client.get_collections().collections]
     if settings.COLLECTION_NAME in existing:
         if not recreate:
+            # Never rebuild or delete silently: refuse to write to a
+            # collection that search cannot use correctly.
+            require_compatible(settings.COLLECTION_NAME, client.get_collection(settings.COLLECTION_NAME))
             logger.info(f"Collection '{settings.COLLECTION_NAME}' already exists.")
             return
         logger.warning(f"Recreating collection '{settings.COLLECTION_NAME}' (--recreate).")
@@ -45,31 +55,43 @@ def ensure_collection(client: QdrantClient, recreate: bool = False) -> None:
 
     client.create_collection(
         collection_name=settings.COLLECTION_NAME,
-        vectors_config={
-            DENSE_VECTOR_NAME: VectorParams(
-                size=384,
-                distance=Distance.COSINE,
-            )
-        },
-        sparse_vectors_config={
-            SPARSE_VECTOR_NAME: SparseVectorParams(
-                index=SparseIndexParams(on_disk=False)
-            )
-        },
+        vectors_config=dense_vectors_config(),
+        sparse_vectors_config=sparse_vectors_config(),
     )
     logger.info(f"Collection '{settings.COLLECTION_NAME}' created.")
 
 
+def enable_idf(client: QdrantClient) -> None:
+    """Explicit, non-destructive migration for collections created before the
+    IDF modifier was configured. Stored document vectors are already correct
+    BM25 term frequencies, so only the collection setting changes."""
+    info = client.get_collection(settings.COLLECTION_NAME)
+    other_problems = [p for p in schema_problems(info) if "IDF" not in p]
+    if other_problems:
+        raise IncompatibleCollectionError(settings.COLLECTION_NAME, other_problems)
+    client.update_collection(
+        collection_name=settings.COLLECTION_NAME,
+        sparse_vectors_config={SPARSE_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)},
+    )
+    require_compatible(settings.COLLECTION_NAME, client.get_collection(settings.COLLECTION_NAME))
+    logger.info(f"IDF modifier enabled on collection '{settings.COLLECTION_NAME}'; no points were changed.")
+
+
 # ── Point ID Resolution ────────────────────────────────────
 # Qdrant point IDs must be an unsigned int or a UUID — arbitrary strings
-# (e.g. a real SKU like "TSHIRT-BLK-M") are not accepted. Numeric catalog
-# IDs map straight through; anything else gets a deterministic UUID5 so the
-# same product ID always resolves to the same point. The original catalog
+# (e.g. a real SKU like "TSHIRT-BLK-M") are not accepted. Canonical decimal
+# IDs ("101") map straight through; anything else gets a deterministic UUID5
+# so the same product ID always resolves to the same point. Numeric-looking
+# IDs that int() would alter ("001", non-ASCII digits) must take the UUID
+# path: converting them would overwrite the product whose ID is "1". Integers
+# beyond Qdrant's unsigned 64-bit range do too. The original catalog
 # ID is kept in the payload (see build_points) and used as the canonical
 # "id" everywhere downstream, so callers never see the UUID.
 def resolve_point_id(product_id: str) -> int | str:
-    if product_id.isdigit():
-        return int(product_id)
+    if product_id.isascii() and product_id.isdigit():
+        number = int(product_id)
+        if str(number) == product_id and number <= MAX_NUMERIC_POINT_ID:
+            return number
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, product_id))
 
 
@@ -128,18 +150,57 @@ def write_report(report: IngestionReport, catalog_version: str) -> Path:
     return out_path
 
 
+# ── Strict validation for fixed-size benchmark catalogs ────
+class CatalogSizeError(RuntimeError):
+    pass
+
+
+def require_catalog_size(expected: int, records: list[ProductRecord], report: IngestionReport) -> None:
+    """Checks everything knowable before Qdrant is touched, so a bad benchmark
+    catalog can't cause --recreate to drop a good collection."""
+    counts = {
+        "source records": report.total_records,
+        "valid records": report.valid_records,
+        "unique point IDs": len({resolve_point_id(r.id) for r in records}),
+    }
+    wrong = [f"{name}: {count}" for name, count in counts.items() if count != expected]
+    if wrong:
+        raise CatalogSizeError(f"Expected exactly {expected} products, but got {', '.join(wrong)}.")
+
+
+def require_indexed_count(client: QdrantClient, expected: int) -> None:
+    indexed = client.count(collection_name=settings.COLLECTION_NAME, exact=True).count
+    if indexed != expected:
+        raise CatalogSizeError(
+            f"Expected exactly {expected} indexed products in '{settings.COLLECTION_NAME}', but found {indexed}. "
+            "The collection may hold products from another catalog: ingest into a new COLLECTION_NAME, "
+            "or use --recreate if this one can be replaced."
+        )
+    logger.info(f"Indexed product count verified: {indexed}.")
+
+
 # ── Entry Point ───────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(description="Validate and ingest a product catalog into Qdrant.")
     parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH, help="Path to the catalog JSON file.")
     parser.add_argument("--catalog-version", type=str, default=settings.CATALOG_VERSION, help="Label used for the report filename and logs.")
+    parser.add_argument("--expect-count", type=int, default=None, help="Strict mode for benchmark catalogs: fail unless the source, valid, unique point-ID and final indexed counts all equal this number. Without it, invalid records are skipped and reported.")
     parser.add_argument("--validate-only", action="store_true", help="Run validation and print/write the report without touching Qdrant.")
     parser.add_argument("--recreate", action="store_true", help="Drop and recreate the Qdrant collection before ingesting (use when switching catalogs).")
+    parser.add_argument("--enable-idf", action="store_true", help="Add the BM25 IDF modifier to the existing collection in place, then exit. Does not ingest or delete anything.")
     args = parser.parse_args()
+
+    if args.enable_idf:
+        try:
+            enable_idf(get_client())
+        except IncompatibleCollectionError as exc:
+            logger.error(str(exc))
+            raise SystemExit(1) from exc
+        return
 
     logger.info(f"Starting ingestion pipeline for {args.data_path} (catalog_version={args.catalog_version}).")
 
-    with open(args.data_path, "r") as f:
+    with open(args.data_path, "r", encoding="utf-8") as f:
         raw_records: list[dict] = json.load(f)
     logger.info(f"Loaded {len(raw_records)} raw records.")
 
@@ -151,13 +212,24 @@ def main() -> None:
         logger.error("Catalog failed ingestibility checks (no valid records, or duplicate IDs present). Aborting.")
         raise SystemExit(1)
 
+    if args.expect_count is not None:
+        try:
+            require_catalog_size(args.expect_count, valid_records, report)
+        except CatalogSizeError as exc:
+            logger.error(str(exc))
+            raise SystemExit(1) from exc
+
     if args.validate_only:
         logger.info("Validate-only mode — skipping Qdrant ingestion.")
         return
 
     embedder = ProductEmbedder()
     client = get_client()
-    ensure_collection(client, recreate=args.recreate)
+    try:
+        ensure_collection(client, recreate=args.recreate)
+    except IncompatibleCollectionError as exc:
+        logger.error(str(exc))
+        raise SystemExit(1) from exc
 
     for batch_start in range(0, len(valid_records), BATCH_SIZE):
         batch = valid_records[batch_start: batch_start + BATCH_SIZE]
@@ -174,7 +246,19 @@ def main() -> None:
         )
         logger.info(f"Uploaded {len(points)} points to Qdrant.")
 
+    if args.expect_count is not None:
+        try:
+            require_indexed_count(client, args.expect_count)
+        except CatalogSizeError as exc:
+            logger.error(str(exc))
+            raise SystemExit(1) from exc
+
     logger.info("Ingestion pipeline complete.")
+    logger.warning(
+        f"Cached answers are keyed by CATALOG_VERSION (currently '{settings.CATALOG_VERSION}' here). "
+        "If catalog content changed, set a new CATALOG_VERSION and restart the backend; "
+        "otherwise answers about the old content can be served until their TTL expires."
+    )
 
 
 if __name__ == "__main__":

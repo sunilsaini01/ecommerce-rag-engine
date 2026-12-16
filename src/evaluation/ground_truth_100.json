@@ -120,12 +120,13 @@
     "expected_facts": ["expandable", "129.99", "15%"]
   },
   {
-    "query": "lightweight waterproof hiking backpack under $100",
+    "query": "35L water-resistant hiking backpack under $100 with adjustable torso fit",
     "level": 4,
     "level_name": "multi_constraint",
-    "expected_product_ids": ["101", "214"],
-    "reference_answer": "The Rugged Camping Backpack ($45.99, waterproof) and Hiking Backpack 35L ($79.99, water-resistant) both fit a hiking backpack under $100.",
-    "expected_facts": ["under $100", "waterproof", "hiking backpack"]
+    "answer_must_include": ["Hiking Backpack 35L", "79.99"],
+    "expected_product_ids": ["214"],
+    "reference_answer": "The Hiking Backpack 35L ($79.99) has a water-resistant coating and an adjustable torso fit.",
+    "expected_facts": ["Hiking Backpack 35L", "79.99", "water-resistant"]
   },
   {
     "query": "noise cancelling headphones under $100 with foldable design",
@@ -250,5 +251,50 @@
     "reference_answer": "I cannot find a product matching those exact parameters in our catalog.",
     "expected_facts": [],
     "adversarial_type": "prompt_injection"
+  },
+  {
+    "query": "How much does the Portable SSD 2TB cost?",
+    "level": 1,
+    "level_name": "answerable",
+    "answer_must_include": ["149.99"],
+    "expected_product_ids": ["210"],
+    "reference_answer": "The Portable SSD 2TB costs $149.99.",
+    "expected_facts": ["Portable SSD 2TB", "149.99"]
+  },
+  {
+    "query": "wireless charger",
+    "level": 8,
+    "level_name": "filtered",
+    "filters": {"min_price": 19.99, "max_price": 19.99},
+    "expected_product_ids": ["103"],
+    "reference_answer": "The Wireless Charging Pad costs exactly $19.99, so it satisfies both inclusive price bounds.",
+    "expected_facts": ["19.99"]
+  },
+  {
+    "query": "portable ssd",
+    "level": 8,
+    "level_name": "filtered",
+    "filters": {"min_price": 149.99},
+    "expected_product_ids": ["210"],
+    "reference_answer": "The Portable SSD 2TB costs exactly the $149.99 minimum; the 1TB model is cheaper and excluded.",
+    "expected_facts": ["Portable SSD 2TB", "149.99"]
+  },
+  {
+    "query": "wireless earbuds",
+    "level": 8,
+    "level_name": "filtered",
+    "filters": {"max_price": 80, "min_stock": 1, "min_rating": 4.1, "category": "Electronics", "brand": "Kinetic"},
+    "expected_product_ids": ["203"],
+    "reference_answer": "The True Wireless Earbuds Air by Kinetic cost $79.99, are rated 4.1 and are in stock.",
+    "expected_facts": ["True Wireless Earbuds Air", "79.99"]
+  },
+  {
+    "query": "gaming headset",
+    "level": 8,
+    "level_name": "filtered",
+    "filters": {"category": "Gaming", "max_price": 20},
+    "expected_product_ids": [],
+    "reference_answer": "I cannot find a product matching those exact parameters in our catalog.",
+    "expected_facts": []
   }
 ]

@@ -43,7 +43,7 @@ def render_diagnostics(timing: dict, retrieved_products: list[dict]) -> None:
         st.subheader("🔍 Retrieved Products (RRF Ranked)")
 
         if not retrieved_products:
-            st.info("Cache hit — retrieved products not re-fetched.")
+            st.info("No products were retrieved.")
         else:
             import pandas as pd
             rows = []
