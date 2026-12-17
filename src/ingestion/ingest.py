@@ -3,6 +3,7 @@
     python -m src.ingestion.ingest                          # sample catalog
     python -m src.ingestion.ingest --dataset wands          # full WANDS catalog
     python -m src.ingestion.ingest --dataset wands --limit 500
+    python -m src.ingestion.ingest --dataset electronics    # Amazon electronics
 
 Exit codes: 0 success, 1 failure, 130 interrupted (rerun to resume).
 """
@@ -23,27 +24,36 @@ from qdrant_client.models import Modifier, SparseVectorParams
 
 from config.settings import settings
 from src.ingestion import pipeline
-from src.ingestion.schemas import ProductRecord, IngestionReport, validate_catalog
+from src.ingestion.schemas import ProductRecord, IngestionReport, SourceError, validate_catalog
 from src.ingestion.embedder import ProductEmbedder
 from src.ingestion.embedding_cache import DEFAULT_CACHE_PATH, CachedEmbedder, EmbeddingCache
 from src.ingestion.collection import (
     DENSE_VECTOR_SIZE,
+    ELECTRONICS_COLLECTION,
     SPARSE_VECTOR_NAME,
+    WANDS_COLLECTION,
     IncompatibleCollectionError,
     require_compatible,
     schema_problems,
 )
+from src.ingestion.download_electronics import DEFAULT_DATA_DIR as DEFAULT_ELECTRONICS_DIR
 from src.ingestion.download_wands import DEFAULT_DATA_DIR as DEFAULT_WANDS_DIR
+from src.ingestion.electronics import ElectronicsSource
 from src.ingestion.points import build_points, resolve_point_id  # noqa: F401  (re-exported)
-from src.ingestion.wands import SourceError, WandsSource
+from src.ingestion.wands import WandsSource
 
 # ── Constants ────────────────────────────────────────────
 DEFAULT_DATA_PATH = Path("data/raw/sample_products.json")
 REPORTS_DIR = Path("data/reports")
 BATCH_SIZE = 64
-WANDS_COLLECTION = "ecommerce_wands"
 LIMITED_SUFFIX = "_limited"
 QDRANT_TIMEOUT_SECONDS = 60
+# Datasets read from a download directory: (source, default directory, collection).
+DOWNLOADED = {
+    "wands": (WandsSource, DEFAULT_WANDS_DIR, WANDS_COLLECTION),
+    "electronics": (ElectronicsSource, DEFAULT_ELECTRONICS_DIR, ELECTRONICS_COLLECTION),
+}
+PAYLOAD_INDEXES = {"electronics": {"price": "float", "brand_key": "keyword"}}
 
 
 # ── Qdrant Setup ─────────────────────────────────────────
@@ -189,10 +199,10 @@ def positive_int(value: str) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Validate and ingest a product catalog into Qdrant.")
-    parser.add_argument("--dataset", choices=["sample", "wands"], default="sample")
+    parser.add_argument("--dataset", choices=["sample", *DOWNLOADED], default="sample")
     parser.add_argument("--data-path", type=Path, default=None, help=f"Sample dataset: catalog JSON file (default {DEFAULT_DATA_PATH}).")
-    parser.add_argument("--data-dir", type=Path, default=None, help=f"WANDS dataset: download directory (default {DEFAULT_WANDS_DIR}).")
-    parser.add_argument("--collection", default=None, help=f"Target collection. Default: COLLECTION_NAME for sample, '{WANDS_COLLECTION}' for wands; '{LIMITED_SUFFIX}' is appended when --limit is used.")
+    parser.add_argument("--data-dir", type=Path, default=None, help=f"Download directory of wands (default {DEFAULT_WANDS_DIR}) or electronics (default {DEFAULT_ELECTRONICS_DIR}).")
+    parser.add_argument("--collection", default=None, help=f"Target collection. Default: COLLECTION_NAME for sample, '{WANDS_COLLECTION}' for wands, '{ELECTRONICS_COLLECTION}' for electronics; '{LIMITED_SUFFIX}' is appended when --limit is used.")
     parser.add_argument("--limit", type=positive_int, default=None, help="Ingest only the first N valid products, for debugging. Marked as limited in the collection and the report.")
     parser.add_argument("--batch-size", type=positive_int, default=BATCH_SIZE, help="Products embedded, cached and upserted per step.")
     parser.add_argument("--no-cache", action="store_true", help="Neither read nor write the local embedding cache.")
@@ -202,10 +212,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rebuild", "--recreate", dest="rebuild", action="store_true", help="DESTRUCTIVE: delete the target collection and all its points, then ingest from scratch. The embedding cache is kept.")
     parser.add_argument("--enable-idf", action="store_true", help="Add the BM25 IDF modifier to the existing collection in place, then exit. Does not ingest or delete anything.")
     args = parser.parse_args()
-    if args.dataset == "wands" and (args.data_path or args.expect_count is not None):
-        parser.error("--data-path and --expect-count apply to the sample dataset; use --data-dir for wands")
+    if args.dataset in DOWNLOADED and (args.data_path or args.expect_count is not None):
+        parser.error("--data-path and --expect-count apply to the sample dataset; use --data-dir for the others")
     if args.dataset == "sample" and args.data_dir:
-        parser.error("--data-dir applies to the wands dataset; use --data-path for sample")
+        parser.error("--data-dir does not apply to the sample dataset; use --data-path")
     if args.limit and args.expect_count is not None:
         parser.error("--limit and --expect-count contradict each other")
     return args
@@ -214,7 +224,7 @@ def parse_args() -> argparse.Namespace:
 def target_collection(args: argparse.Namespace) -> str:
     if args.collection:
         return args.collection
-    name = WANDS_COLLECTION if args.dataset == "wands" else settings.COLLECTION_NAME
+    name = DOWNLOADED[args.dataset][2] if args.dataset in DOWNLOADED else settings.COLLECTION_NAME
     return name + LIMITED_SUFFIX if args.limit else name
 
 
@@ -234,8 +244,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     ingest_start = None
     lock = contextlib.ExitStack()
     try:
-        if args.dataset == "wands":
-            source: Any = WandsSource(args.data_dir or DEFAULT_WANDS_DIR)
+        if args.dataset in DOWNLOADED:
+            create_source, default_dir, _ = DOWNLOADED[args.dataset]
+            source: Any = create_source(args.data_dir or default_dir)
         else:
             source = SampleSource(args.data_path or DEFAULT_DATA_PATH, args.catalog_version, args.expect_count)
         report["provenance"] = source.provenance()
@@ -276,6 +287,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 cache.close()
         if args.expect_count is not None:
             require_indexed_count(client, args.expect_count, collection)
+        pipeline.with_retries(
+            lambda: pipeline.create_payload_indexes(client, collection, PAYLOAD_INDEXES.get(args.dataset, {})),
+            stats.operations, "Payload indexes",
+        )
         pipeline.with_retries(
             lambda: pipeline.set_marker(client, target, pipeline.COMPLETE, stats.verified),
             stats.operations, "Completion marker",

@@ -26,7 +26,7 @@ from src.backend.observability.tracing import traceable, only_fields
     # search_service/cache_service/llm_service are live objects (one holds
     # the Groq client, which holds the real API key) — never let them near
     # the trace serializer. See tracing.only_fields.
-    process_inputs=only_fields("query", "limit", "filters"),
+    process_inputs=only_fields("query", "limit", "filters", "collection"),
 )
 async def run_rag_pipeline(
     query: str,
@@ -35,13 +35,15 @@ async def run_rag_pipeline(
     cache_service: CacheService,
     llm_service: LLMService,
     filters: ProductFilters | None = None,
+    collection: str | None = None,
 ) -> dict:
     total_start = time.perf_counter()
 
     # Step 1: Cache check
     cache_start = time.perf_counter()
-    filter_kwargs = {"filters": filters} if filters is not None else {}
-    cache_result = await cache_service.lookup(query, limit=limit, **filter_kwargs)
+    options = {"filters": filters, "collection": collection}
+    options = {name: value for name, value in options.items() if value is not None}
+    cache_result = await cache_service.lookup(query, limit=limit, **options)
     cache_ms = (time.perf_counter() - cache_start) * 1000
 
     if cache_result["cache_hit"]:
@@ -65,7 +67,7 @@ async def run_rag_pipeline(
     # Step 2: Hybrid search
     logger.info(f"[CACHE MISS] query='{query}' — running hybrid search.")
     search_start = time.perf_counter()
-    raw_results = await search_service.search(query=query, limit=limit, **filter_kwargs)
+    raw_results = await search_service.search(query=query, limit=limit, **options)
     search_ms = (time.perf_counter() - search_start) * 1000
 
     if not raw_results:

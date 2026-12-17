@@ -59,7 +59,7 @@ def _is_retryable(exc: httpx.HTTPError) -> bool:
 
 
 @contextmanager
-def _temporary_path(destination: Path) -> Iterator[Path]:
+def temporary_path(destination: Path) -> Iterator[Path]:
     """A name no other process uses, removed again unless it was published."""
     temporary = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.part")
     try:
@@ -70,7 +70,7 @@ def _temporary_path(destination: Path) -> Iterator[Path]:
 
 def fetch(client: httpx.Client, url: str, destination: Path, expected_sha256: str) -> None:
     """Stream to a temporary file, verify, then move into place atomically."""
-    with _temporary_path(destination) as temporary:
+    with temporary_path(destination) as temporary:
         _download(client, url, temporary, destination.name)
         actual = sha256_file(temporary)
         if actual != expected_sha256:
@@ -122,7 +122,7 @@ def write_manifest(data_dir: Path) -> None:
             for name, (source, expected) in FILES.items()
         },
     }
-    with _temporary_path(data_dir / MANIFEST_NAME) as temporary:
+    with temporary_path(data_dir / MANIFEST_NAME) as temporary:
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         os.replace(temporary, data_dir / MANIFEST_NAME)
 

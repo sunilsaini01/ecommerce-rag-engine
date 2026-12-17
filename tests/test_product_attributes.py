@@ -47,7 +47,7 @@ async def test_filters_enforced_in_native_and_fallback_retrieval(fallback, filte
         ) for i, override in enumerate(overrides, start=1)
     ])
     service = ProductSearchService.__new__(ProductSearchService)
-    service._schema_verified = True  # small 2-d fixture; schema checks: test_collection_schema.py
+    service._verified = {settings.COLLECTION_NAME}  # small 2-d fixture; schema checks: test_collection_schema.py
     service._vectorize_query = AsyncMock(return_value=([1.0, 0.1], {"indices": [1], "values": [1.0]}))
 
     async def query_points(**kwargs):

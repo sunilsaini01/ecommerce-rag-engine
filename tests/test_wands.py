@@ -217,7 +217,7 @@ class TestDownload:
         assert list(tmp_path.iterdir()) == []
 
     def test_simultaneous_downloads_use_different_temporary_files(self, tmp_path):
-        with download_wands._temporary_path(tmp_path / "a") as first, download_wands._temporary_path(tmp_path / "a") as second:
+        with download_wands.temporary_path(tmp_path / "a") as first, download_wands.temporary_path(tmp_path / "a") as second:
             assert first != second
 
     def test_every_published_file_is_pinned(self):

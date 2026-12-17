@@ -35,13 +35,13 @@ def encode_cached_response(answer: str, retrieved_products: list[dict]) -> str:
     })
 
 
-def config_fingerprint() -> str:
+def config_fingerprint(collection: str | None = None) -> str:
     """Digest of everything besides the request itself that can change an
     answer: the operator-set versions, the collection, and the prompt,
     generation and retrieval settings defined in code."""
     identity = {
         "catalog_version": settings.CATALOG_VERSION,
-        "collection": settings.COLLECTION_NAME,
+        "collection": collection or settings.COLLECTION_NAME,
         "prompt_version": settings.PROMPT_VERSION,
         "model": settings.MODEL_VERSION,
         "context_format": CONTEXT_FORMAT_VERSION,
@@ -63,7 +63,9 @@ class CacheService:
         )
         logger.info(f"CacheService initialized at '{settings.REDIS_HOST}:{settings.REDIS_PORT}'")
 
-    def _generate_key(self, prefix: str, query: str, limit: int = 5, filters: ProductFilters | None = None) -> str:
+    def _generate_key(
+        self, prefix: str, query: str, limit: int = 5, filters: ProductFilters | None = None, collection: str | None = None,
+    ) -> str:
         """Separate answers by configuration fingerprint, limit, canonical
         filters, and normalized query. Versions are repeated in clear text
         only to make keys readable in redis-cli. Empty filters and omitted
@@ -78,7 +80,7 @@ class CacheService:
         filter_digest = hashlib.sha256(json.dumps(filter_data, sort_keys=True).encode()).hexdigest()
         return (
             f"{prefix}:{settings.CATALOG_VERSION}:{settings.PROMPT_VERSION}:"
-            f"{settings.MODEL_VERSION}:config:{config_fingerprint()}:limit:{limit}:filters:{filter_digest}:{hash_digest}"
+            f"{settings.MODEL_VERSION}:config:{config_fingerprint(collection)}:limit:{limit}:filters:{filter_digest}:{hash_digest}"
         )
 
     async def get(self, key: str) -> str | None:
@@ -99,11 +101,13 @@ class CacheService:
         logger.info(f"Cache invalidated for key: {key}")
 
     @traceable(name="cache_lookup", run_type="tool")
-    async def lookup(self, query: str, limit: int = 5, filters: ProductFilters | None = None) -> dict:
+    async def lookup(
+        self, query: str, limit: int = 5, filters: ProductFilters | None = None, collection: str | None = None,
+    ) -> dict:
         """Traced cache-check used by the /ask pipeline. Returns the cache key
         (for the write-back) and whether it was a hit. An entry in an older or
         otherwise invalid format is a miss and gets overwritten."""
-        key = self._generate_key("rag:cache", query, limit, filters)
+        key = self._generate_key("rag:cache", query, limit, filters, collection)
         value = await self.get(key)
         miss = {"cache_key": key, "cache_hit": False, "answer": None, "retrieved_products": []}
         if value is None:

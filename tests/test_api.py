@@ -155,7 +155,9 @@ class TestRequestValidation:
         assert app.state.search_service.search.call_args.kwargs["query"] == "widget  comparison"
         assert app.state.search_service.search.call_args.kwargs["limit"] == limit
         if endpoint == "ask":
-            app.state.cache_service.lookup.assert_awaited_once_with("widget  comparison", limit=limit)
+            app.state.cache_service.lookup.assert_awaited_once_with(
+                "widget  comparison", limit=limit, collection=settings.COLLECTION_NAME,
+            )
             assert app.state.llm_service.generate_answer.call_args.kwargs["query"] == "widget  comparison"
 
     @pytest.mark.parametrize("query_length,status", [(200, 200), (201, 422)])

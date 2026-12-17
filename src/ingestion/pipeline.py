@@ -202,6 +202,13 @@ def prepare_collection(client: QdrantClient, target: Target, rebuild: bool, rebu
     set_marker(client, target, IN_PROGRESS)
 
 
+def create_payload_indexes(client: QdrantClient, collection: str, fields: dict[str, str]) -> None:
+    """Without an index, Qdrant can miss matches of a narrow filter. Creating
+    an index that already exists changes nothing."""
+    for name, schema in fields.items():
+        client.create_payload_index(collection, field_name=name, field_schema=schema, wait=True)
+
+
 def set_marker(client: QdrantClient, target: Target, status: str, points: int | None = None) -> None:
     client.update_collection(target.collection, metadata={MARKER_KEY: target.marker(status, points)})
     stored = read_marker(client.get_collection(target.collection))
