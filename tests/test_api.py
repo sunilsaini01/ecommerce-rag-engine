@@ -167,3 +167,14 @@ class TestRequestValidation:
         response = client.post(f"/api/v1/{endpoint}", json={"q": "widget"})
         assert response.status_code == 200
         assert app.state.search_service.search.call_args.kwargs["limit"] == 5
+
+
+@pytest.mark.parametrize("endpoint,results", [("search", "results"), ("ask", "retrieved_products")])
+def test_wands_fields_reach_the_client_but_not_the_llm(client, endpoint, results):
+    fields = {"product_classes": ["Beds"], "category_path": ["Furniture", "Beds"], "rating_count": 15}
+    app.state.search_service.search.return_value[0].update(fields)
+    response = client.post(f"/api/v1/{endpoint}", json={"q": "bed"})
+    assert response.status_code == 200
+    assert fields.items() <= response.json()[results][0].items()
+    if endpoint == "ask":
+        assert "category_path" not in app.state.llm_service.generate_answer.call_args.kwargs["context"]

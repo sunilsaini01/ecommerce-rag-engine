@@ -216,6 +216,10 @@ class TestDownload:
         assert requests.count("product.csv") == 1
         assert list(tmp_path.iterdir()) == []
 
+    def test_simultaneous_downloads_use_different_temporary_files(self, tmp_path):
+        with download_wands._temporary_path(tmp_path / "a") as first, download_wands._temporary_path(tmp_path / "a") as second:
+            assert first != second
+
     def test_every_published_file_is_pinned(self):
         assert set(download_wands.FILES) == {"product.csv", "query.csv", "label.csv", "LICENSE"}
         assert all(len(checksum) == 64 for _, checksum in download_wands.FILES.values())

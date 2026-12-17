@@ -174,7 +174,10 @@ class TestRagPipeline:
     @pytest.mark.parametrize("answer,synthetic,disclosed", [
         ("The lamp costs $956.99.", True, True),
         ("The lamp costs 956.99 dollars.", True, True),
+        ("The lamp costs about 957 dollars.", True, True),
+        ("It is priced at 957.", True, True),
         (NO_MATCH_MESSAGE, True, False),
+        ("The lamp is 35 inches tall.", True, False),
         ("The lamp is made of brass.", True, False),
         ("The lamp costs $956.99.", False, False),
     ])

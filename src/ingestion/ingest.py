@@ -8,6 +8,8 @@ Exit codes: 0 success, 1 failure, 130 interrupted (rerun to resume).
 """
 
 import argparse
+import contextlib
+import hashlib
 import itertools
 import json
 import time
@@ -31,7 +33,7 @@ from src.ingestion.collection import (
     require_compatible,
     schema_problems,
 )
-from src.ingestion.download_wands import DEFAULT_DATA_DIR as DEFAULT_WANDS_DIR, sha256_file
+from src.ingestion.download_wands import DEFAULT_DATA_DIR as DEFAULT_WANDS_DIR
 from src.ingestion.points import build_points, resolve_point_id  # noqa: F401  (re-exported)
 from src.ingestion.wands import SourceError, WandsSource
 
@@ -142,7 +144,9 @@ class SampleSource:
     price_config: dict[str, Any] = {"synthetic": False}
 
     def __init__(self, path: Path, catalog_version: str, expect_count: int | None):
-        raw_records: list[dict] = json.loads(path.read_text(encoding="utf-8"))
+        content = path.read_bytes()  # hashed and parsed from the same bytes
+        self.sha256 = hashlib.sha256(content).hexdigest()
+        raw_records: list[dict] = json.loads(content.decode("utf-8"))
         logger.info(f"Loaded {len(raw_records)} raw records.")
         self.path = path
         self._records, self.report = validate_catalog(raw_records, source_file=str(path))
@@ -154,7 +158,7 @@ class SampleSource:
             require_catalog_size(expect_count, self._records, self.report)
 
     def provenance(self) -> dict[str, Any]:
-        return {"dataset": "sample", "revision": None, "files": {self.path.name: {"sha256": sha256_file(self.path)}}}
+        return {"dataset": "sample", "revision": None, "files": {self.path.name: {"sha256": self.sha256}}}
 
     def records(self):
         return iter(self._records)
@@ -228,6 +232,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     timings: dict[str, float] = {}
     ingest_start = None
+    lock = contextlib.ExitStack()
     try:
         if args.dataset == "wands":
             source: Any = WandsSource(args.data_dir or DEFAULT_WANDS_DIR)
@@ -256,6 +261,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             collection=collection, dataset=args.dataset, scope=scope, revision=report["provenance"]["revision"],
             config_hash=pipeline.target_config_hash(source.text_config, source.price_config),
         )
+        lock.enter_context(pipeline.collection_lock(collection, DEFAULT_CACHE_PATH.parent))
         pipeline.prepare_collection(client, target, args.rebuild, rebuild_any=bool(args.collection))
         cache = None if args.no_cache else EmbeddingCache(DEFAULT_CACHE_PATH)
         try:
@@ -270,13 +276,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 cache.close()
         if args.expect_count is not None:
             require_indexed_count(client, args.expect_count, collection)
-        pipeline.set_marker(client, target, pipeline.COMPLETE, stats.verified)
+        pipeline.with_retries(
+            lambda: pipeline.set_marker(client, target, pipeline.COMPLETE, stats.verified),
+            stats.operations, "Completion marker",
+        )
         if stats.points_not_in_run:
             logger.warning(
                 f"'{collection}' also holds {stats.points_not_in_run} points that are not part of this run. "
                 "Upserts never remove products; use --rebuild to drop them."
             )
-        info = client.get_collection(collection)
+        info = pipeline.with_retries(lambda: client.get_collection(collection), stats.operations, "Collection details")
         report["collection"] = {
             "marker": pipeline.read_marker(info), "qdrant_status": str(getattr(info.status, "value", info.status)),
             "dense": info.config.params.vectors["dense"].model_dump(mode="json", exclude_none=True),
@@ -292,6 +301,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         report["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         raise
     finally:
+        lock.close()
         if ingest_start is not None:
             seconds = time.perf_counter() - ingest_start
             timings["ingestion_seconds"] = round(seconds, 2)
@@ -303,6 +313,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "failed_operations": stats.operations["failed_operations"],
         }
         report["embedding_cache"] = {kind: dict(c) for kind, c in embedder.stats.items()} if embedder else None
+        report["embedding_cache_error"] = embedder.cache_error if embedder else None
         report["collection"] = {
             "name": None if args.validate_only else collection, "points_total": stats.points_total,
             "points_not_in_this_run": stats.points_not_in_run, **report.get("collection", {}),

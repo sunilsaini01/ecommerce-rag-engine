@@ -9,7 +9,7 @@ from src.backend.models.api_schemas import (
     RetrievedProduct,
     TimingBreakdown,
     AskResponseEnvelope,
-    ProductAttributes,
+    ProductDetails,
 )
 from src.backend.services.search import ProductSearchService
 from src.backend.services.cache import CacheService
@@ -68,7 +68,7 @@ async def search_products(
             price=r.get("price", 0.0),
             category=r.get("category", ""),
             score=r["score"],
-            **ProductAttributes.model_validate(r).model_dump(),
+            **ProductDetails.model_validate(r).model_dump(),
         )
         for r in raw_results
     ]

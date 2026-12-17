@@ -128,7 +128,9 @@ def _checksum(data: bytes) -> bytes:
 # ── Cached embedding ───────────────────────────────────────
 class CachedEmbedder:
     """Serves vectors from the cache and computes the rest. The model is only
-    created when something has to be computed. `cache=None` disables caching."""
+    created when something has to be computed. `cache=None` disables caching,
+    and so does a database error: the cache only saves time, so losing it must
+    not stop an ingestion."""
 
     def __init__(self, create_embedder: Callable[[], Any], identities: dict[str, dict], dense_size: int,
                  cache: EmbeddingCache | None):
@@ -137,12 +139,35 @@ class CachedEmbedder:
         self._identities = {kind: identity_hash(identity) for kind, identity in identities.items()}
         self._dense_size = dense_size
         self._cache = cache
+        self.cache_error: str | None = None
         self.stats: dict[str, Counter] = {
             kind: Counter(hits=0, misses=0, corrupt=0, computed=0) for kind in ("dense", "sparse")
         }
 
     def embed(self, texts: list[str]) -> tuple[list[np.ndarray], list[dict[str, Any]]]:
         return self._vectors("dense", texts), self._vectors("sparse", texts)
+
+    def _stop_caching(self, exc: sqlite3.Error) -> None:
+        self._cache = None
+        self.cache_error = f"{type(exc).__name__}: {exc}"
+        logger.warning(f"Embedding cache failed ({self.cache_error}); continuing this run without it.")
+
+    def _stored(self, kind: str, identity: str, text_hashes: list[str]) -> dict[str, tuple[bytes, bytes]]:
+        if not self._cache:
+            return {}
+        try:
+            return self._cache.get(kind, identity, text_hashes)
+        except sqlite3.Error as exc:
+            self._stop_caching(exc)
+            return {}
+
+    def _store(self, kind: str, identity: str, entries: dict[str, bytes]) -> None:
+        if not self._cache:
+            return
+        try:
+            self._cache.put(kind, identity, entries)
+        except sqlite3.Error as exc:
+            self._stop_caching(exc)
 
     def _decode(self, kind: str, data: bytes) -> Any:
         return decode_dense(data, self._dense_size) if kind == "dense" else decode_sparse(data)
@@ -158,7 +183,7 @@ class CachedEmbedder:
         hashes = [hashlib.sha256(text.encode()).hexdigest() for text in texts]
         identity, stats = self._identities[kind], self.stats[kind]
         vectors: dict[str, Any] = {}
-        stored = self._cache.get(kind, identity, list(dict.fromkeys(hashes))) if self._cache else {}
+        stored = self._stored(kind, identity, list(dict.fromkeys(hashes)))
         for text_hash, (checksum, data) in stored.items():
             try:
                 if checksum != _checksum(data):
@@ -177,6 +202,5 @@ class CachedEmbedder:
             # Decoding validates fresh vectors by the same rules before they are stored.
             vectors.update({h: self._decode(kind, data) for h, data in encoded.items()})
             stats["computed"] += len(encoded)
-            if self._cache:
-                self._cache.put(kind, identity, encoded)
+            self._store(kind, identity, encoded)
         return [vectors[h] for h in hashes]

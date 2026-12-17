@@ -20,6 +20,7 @@ must never reach product embeddings.
 
 import csv
 import hashlib
+import io
 import json
 import re
 from collections import Counter
@@ -30,7 +31,7 @@ from typing import Any
 
 from pydantic import Field, ValidationError
 
-from src.ingestion.download_wands import FILES, LICENSE_NAME, MANIFEST_NAME, RAW_URL, REPOSITORY, REVISION, sha256_file
+from src.ingestion.download_wands import FILES, LICENSE_NAME, MANIFEST_NAME, RAW_URL, REPOSITORY, REVISION
 from src.ingestion.schemas import ProductRecord
 
 EXPECTED_COLUMNS = [
@@ -321,7 +322,8 @@ def map_row(row: dict[str | None, Any]) -> tuple[WandsProductRecord, Counter]:
 
 # ── Source ─────────────────────────────────────────────────
 class WandsSource:
-    """Streams the catalog; only product IDs are held in memory."""
+    """Parses records one at a time from a copy of product.csv (about 90 MB)
+    held in memory, so what is ingested is exactly what was checksummed."""
 
     dataset = "wands"
 
@@ -330,7 +332,8 @@ class WandsSource:
         self.path = data_dir / "product.csv"
         if not self.path.is_file():
             raise SourceError(f"{self.path} not found. Run `python -m src.ingestion.download_wands --data-dir {data_dir}`.")
-        self.sha256 = sha256_file(self.path)
+        self._content = self.path.read_bytes()
+        self.sha256 = hashlib.sha256(self._content).hexdigest()
         if self.sha256 != FILES["product.csv"][1]:
             raise SourceError(
                 f"{self.path} does not match WANDS revision {REVISION[:12]} (sha256 {self.sha256}). "
@@ -362,7 +365,7 @@ class WandsSource:
 
     def _rows(self) -> Iterator[tuple[int, WandsProductRecord | None, Counter | RowRejected, str | None]]:
         seen: set[str] = set()
-        with open(self.path, encoding="utf-8", newline="") as f:
+        with io.TextIOWrapper(io.BytesIO(self._content), encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f, delimiter="\t")
             if reader.fieldnames != EXPECTED_COLUMNS:
                 raise SourceError(f"Unexpected columns in {self.path}: {reader.fieldnames}")
