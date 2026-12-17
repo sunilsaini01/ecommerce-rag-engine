@@ -16,6 +16,10 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+SAMPLE_COLLECTION = "ecommerce_products"
+WANDS_COLLECTION = "ecommerce_wands"
+ELECTRONICS_COLLECTION = "ecommerce_electronics"
+
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
 DENSE_VECTOR_SIZE = 384  # BAAI/bge-small-en-v1.5

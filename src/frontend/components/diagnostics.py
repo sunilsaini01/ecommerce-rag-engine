@@ -11,6 +11,11 @@ def has_synthetic_prices(products: list[dict]) -> bool:
     return any(product.get("price_is_synthetic") for product in products)
 
 
+def price_period(products: list[dict]) -> str | None:
+    """When the shown prices were collected, if the catalog says so."""
+    return next((product["price_as_of"] for product in products if product.get("price_as_of")), None)
+
+
 def render_diagnostics(timing: dict, retrieved_products: list[dict]) -> None:
     with st.sidebar:
         st.title("⚙️ Engine Diagnostics")

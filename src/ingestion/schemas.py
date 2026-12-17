@@ -43,6 +43,10 @@ OPTIONAL_ATTRIBUTE_FIELDS: tuple[str, ...] = (
 )
 
 
+class SourceError(RuntimeError):
+    """A catalog source as a whole is unusable (as opposed to a single bad row)."""
+
+
 class ProductRecord(BaseModel):
     id: str
     title: str

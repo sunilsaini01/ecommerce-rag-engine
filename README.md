@@ -245,8 +245,8 @@ Downloaded, validated and indexed are separate states. Downloading says nothing 
 
 | Option | Effect |
 |---|---|
-| `--dataset sample\|wands` | `sample` is the default, so earlier commands work unchanged |
-| `--data-dir` | WANDS download directory (default `data/wands`) |
+| `--dataset sample\|wands\|electronics` | `sample` is the default, so earlier commands work unchanged |
+| `--data-dir` | download directory (default `data/wands` or `data/electronics`) |
 | `--collection` | target collection |
 | `--limit N` | first N valid products only, for debugging |
 | `--batch-size N` | products embedded, cached and upserted per step (default 64) |
@@ -328,6 +328,49 @@ One full load on 2026-12-16: Intel Core i5-12500H laptop (CPU only, on mains pow
 | Same command again | 0 | 43 s | 1,007 |
 
 Nearly all of the first run is dense embedding on the CPU. Speed varied between about 11 and 28 products/s during the day, so expect 25 to 65 minutes on similar hardware. The embedding cache takes about 127 MB.
+
+---
+
+## Electronics Catalog
+
+17,631 electronics products with real prices, brands and human relevance judgments, built from two public Amazon datasets:
+
+| Source | Provides | License |
+|---|---|---|
+| [Amazon Reviews 2023](https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023) (McAuley Lab), Electronics and Cell Phones & Accessories | titles, prices, brands, ratings, details | **none published** |
+| [Amazon ESCI](https://github.com/amazon-science/esci-data) (Shopping Queries Dataset) | 33,630 US judgments of these products across 9,913 queries | Apache 2.0 |
+
+Because the first source has no published license, its data is never committed: `data/electronics/` is gitignored and everyone builds their own copy.
+
+Of the 2,898,502 products in the two categories, 776,681 have a price and 41,667 have at least one US judgment. The catalog is the 17,631 that have both.
+
+```bash
+# 1. Build data/electronics/. Needs requirements-dev.txt (for pyarrow).
+#    Downloads about 3.2 GB in 17 files, but keeps only about 130 MB. To continue after an interruption, run it again.
+python -m src.ingestion.download_electronics
+
+# 2. Load it into ecommerce_electronics. Has the same options and safeguards as WANDS.
+python -m src.ingestion.ingest --dataset electronics
+```
+
+- **Prices are real but old.** They were listed on Amazon when the dataset was collected in 2023. Every product carries `price_as_of: "2023"`, and Streamlit says so under the answer. A few are implausible in the source (three are below $1) and are kept as they are.
+- **Brand** is the maker named in the product details, or else the store, unless that is a reseller or placeholder such as "Amazon Renewed" or "Generic". 69 products have none. The brand filter ignores case.
+- **Category** is the second level of Amazon's category path, such as `Computers & Accessories`.
+- There is no stock, availability or discount data.
+- Only six features, twelve specifications and 600 characters of description are stored per product, to keep the LLM context small.
+- The embedded text is `Title | Brand | Category | Features | Description`. Prices, queries and judgments are never embedded.
+- The first full load took 38 minutes (7.7 products/s) on the laptop described under [Measured ingestion](#measured-ingestion). All 17,631 products were found in Qdrant, with none rejected.
+- `judgments.jsonl` is kept for evaluation. ESCI judged products that are not in this catalog too, so most queries are only partly covered: 2,434 have at least five judged products here, including one exact match.
+
+### Choosing a catalog
+
+`/search` and `/ask` accept `"catalog": "electronics"`, `"furniture"` (WANDS) or `"sample"`. Without it, they use `COLLECTION_NAME`. `GET /api/v1/catalogs` lists the ones that are loaded, and Streamlit shows a switch when there are at least two. Cached answers are kept apart per catalog.
+
+### Price limits in questions
+
+In the electronics catalog, a limit in the question becomes a real filter: "wireless charger under $25" only retrieves products up to $24.99. Recognized forms are under, below, less than, up to, at most, over, above, more than, at least, and between or from ... to. The amount needs a currency ("$25" or "25 dollars"), so "under 5 lbs" is left alone. Price limits set through `filters` take priority. The response reports what was applied in `applied_filters`.
+
+This is off for WANDS, whose prices are simulated, and for the sample catalog, whose benchmark was measured without it.
 
 ---
 
@@ -527,7 +570,7 @@ The extended 36-case benchmark is the authoritative CI gate. The legacy evaluato
 
 ## API Reference
 
-Unchanged from the original design — this evolution deliberately did not break `/search` or `/ask`.
+Earlier requests to `/search` and `/ask` work unchanged. Both also accept an optional `catalog` (see [Choosing a catalog](#choosing-a-catalog)).
 
 ### POST /api/v1/search
 ```json
@@ -541,7 +584,7 @@ Both endpoints accept an optional `filters` object. All supplied conditions are 
 {"q": "wireless headphones", "limit": 5, "filters": {"min_price": 0, "max_price": 100, "min_stock": 1, "min_rating": 4, "category": "Electronics", "brand": "Aurelia"}}
 ```
 
-Price bounds are inclusive; `min_stock: 1` requires positive stock. Category and brand use exact, case-sensitive catalog values. Products with missing attributes do not satisfy filters on those attributes. Invalid ranges, blank category/brand names, and unknown filter fields return HTTP 422. Omitting filters preserves unfiltered search. Natural-language constraints are not automatically extracted; use the filter fields or the Streamlit filter controls.
+Price bounds are inclusive; `min_stock: 1` requires positive stock. Category uses exact, case-sensitive catalog values, and so does brand except in the electronics catalog, where case is ignored. Products with missing attributes do not satisfy filters on those attributes. Invalid ranges, blank category/brand names, and unknown filter fields return HTTP 422. Omitting filters preserves unfiltered search. Price limits are read from the question in the [electronics catalog](#price-limits-in-questions) only; for everything else use the filter fields or the Streamlit filter controls.
 
 The LLM receives JSON product records containing all available brand, rating, stock, availability, discount, review count, features, tags, specifications, colors, and sizes alongside the original core fields. Missing optional values are omitted, and actual zero values are preserved. Both API responses and cached product lists retain these attributes. Catalog embedding text also includes specifications, colors, and sizes: re-ingest the catalog to refresh vectors for these additions. Existing payloads support the filters and richer context immediately after restarting the backend.
 
@@ -624,6 +667,7 @@ ecommerce-rag-engine/
 ├── data/
 │   ├── raw/{sample_products.json, products_100.json}
 │   ├── wands/                      # downloaded, gitignored
+│   ├── electronics/                # built locally, gitignored
 │   ├── cache/                      # embedding cache, gitignored
 │   └── reports/                    # generated, gitignored
 ├── src/
@@ -632,6 +676,9 @@ ecommerce-rag-engine/
 │   │   ├── catalog_generator.py    # deterministic family/variant catalog generator
 │   │   ├── download_wands.py       # pinned, checksummed WANDS download
 │   │   ├── wands.py                # WANDS mapping, simulated prices, embedding text
+│   │   ├── download_electronics.py # builds the Amazon electronics catalog
+│   │   ├── electronics.py          # electronics mapping and embedding text
+│   │   ├── text.py                 # shared text helpers
 │   │   ├── embedding_cache.py      # SQLite document-embedding cache
 │   │   ├── pipeline.py             # batches, retries, collection markers, reports
 │   │   ├── points.py               # product -> Qdrant point
@@ -645,6 +692,8 @@ ecommerce-rag-engine/
 │   │   ├── models/api_schemas.py
 │   │   └── services/
 │   │       ├── search.py           # hybrid retrieval + RRF, per-stage tracing
+│   │       ├── catalogs.py         # catalog name -> collection
+│   │       ├── price_query.py      # "under $25" -> price filter
 │   │       ├── cache.py            # versioned keys, envelope caching
 │   │       ├── llm.py              # Groq + injection-hardened system prompt
 │   │       ├── context_builder.py
@@ -666,8 +715,8 @@ ecommerce-rag-engine/
 
 ## Known Limitations
 
-- **Reranking and automatic query understanding are not implemented.** Explicit metadata filtering is implemented; natural-language constraints are not automatically converted into filters. The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
-- **Retrieval quality on WANDS has not been measured.** All evaluation results in this README are for the 100-product sample catalog, and the quality gate only covers that one.
+- **Reranking and automatic query understanding are not implemented.** Explicit metadata filtering is implemented; natural-language constraints are not converted into filters, except price limits in the electronics catalog. The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
+- **Retrieval quality on WANDS and the electronics catalog has not been measured.** All evaluation results in this README are for the 100-product sample catalog, and the quality gate only covers that one.
 - **WANDS prices are simulated** (see [Prices are simulated](#prices-are-simulated)).
 - **LLM-as-judge metrics (`faithfulness_semantic`, `answer_relevance`, `context_relevance`) were not run** in the numbers reported above — `--llm-judge` exists, but roughly doubles Groq calls per evaluation run and was left opt-in.
 - **Per-method retrieval attribution (dense vs. sparse) is only available when the Python fallback path runs**, not on the default native-fusion fast path — a genuine Qdrant API constraint, not a tracing gap (see LangSmith section above).

@@ -32,7 +32,8 @@ from typing import Any
 from pydantic import Field, ValidationError
 
 from src.ingestion.download_wands import FILES, LICENSE_NAME, MANIFEST_NAME, RAW_URL, REPOSITORY, REVISION
-from src.ingestion.schemas import ProductRecord
+from src.ingestion.schemas import ProductRecord, SourceError
+from src.ingestion.text import normalize, truncate
 
 EXPECTED_COLUMNS = [
     "product_id", "product_name", "product_class", "category hierarchy", "product_description",
@@ -40,10 +41,6 @@ EXPECTED_COLUMNS = [
 ]
 UNKNOWN_CATEGORY = "Unknown"
 MAX_REJECTION_EXAMPLES = 5
-
-
-class SourceError(RuntimeError):
-    """The source as a whole is unusable (as opposed to a single bad row)."""
 
 
 class RowRejected(ValueError):
@@ -189,18 +186,6 @@ EMBEDDED_ATTRIBUTES = (
     "framematerial", "upholsterymaterial", "topmaterial", "shape", "pattern", "finish", "theme",
     "location", "features", "size",
 )
-
-
-def normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def truncate(text: str, limit: int) -> str:
-    """At most `limit` characters, cut at a word boundary where possible."""
-    if len(text) <= limit:
-        return text
-    head, _, partial = text[:limit + 1].rpartition(" ")
-    return head if head else partial[:limit]
 
 
 def embedding_text_config() -> dict[str, Any]:

@@ -14,9 +14,11 @@ from qdrant_client.models import (
 
 from config.settings import settings
 from src.backend.models.api_schemas import ProductFilters
-from src.backend.services.errors import DependencyUnavailable
+from src.backend.services.catalogs import CATALOGS
+from src.backend.services.errors import CatalogNotLoaded, DependencyUnavailable
 from src.ingestion.collection import DENSE_VECTOR_NAME, SPARSE_VECTOR_NAME, IncompatibleCollectionError, require_compatible
 from src.ingestion.embedder import DENSE_MODEL_NAME, SPARSE_MODEL_NAME, ProductEmbedder
+from src.ingestion.text import brand_key
 from src.backend.observability.tracing import traceable
 
 # Reciprocal Rank Fusion: score = sum over methods of 1 / (RRF_K + rank),
@@ -60,14 +62,19 @@ def build_product_filter(filters: ProductFilters | None) -> Filter | None:
     for key, value in (("stock", filters.min_stock), ("rating", filters.min_rating)):
         if value is not None:
             conditions.append(FieldCondition(key=key, range=Range(gte=value)))
-    for key, value in (("category", filters.category), ("brand", filters.brand)):
-        if value is not None:
-            conditions.append(FieldCondition(key=key, match=MatchValue(value=value)))
+    if filters.category is not None:
+        conditions.append(FieldCondition(key="category", match=MatchValue(value=filters.category)))
+    if filters.brand is not None:
+        # brand_key ignores case; catalogs without it match the exact name.
+        conditions.append(Filter(should=[
+            FieldCondition(key="brand", match=MatchValue(value=filters.brand)),
+            FieldCondition(key="brand_key", match=MatchValue(value=brand_key(filters.brand))),
+        ]))
     return Filter(must=conditions) if conditions else None
 
 
 class ProductSearchService:
-    _schema_verified = False
+    _verified: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         self.client = AsyncQdrantClient(
@@ -82,20 +89,38 @@ class ProductSearchService:
     async def close(self) -> None:
         await self.client.close()
 
-    async def _verify_schema(self) -> None:
-        """Checked once per process before the first query: an index without
-        the IDF modifier answers normally but ranks incorrectly."""
-        if self._schema_verified:
+    async def available_catalogs(self) -> list[dict]:
+        """Catalogs whose collection exists, with the one served by default."""
+        try:
+            response = await asyncio.wait_for(self.client.get_collections(), settings.SEARCH_TIMEOUT_SECONDS)
+        except Exception as exc:
+            raise DependencyUnavailable("Product search service") from exc
+        loaded = {collection.name for collection in response.collections}
+        return [
+            {"name": name, "is_default": collection == settings.COLLECTION_NAME}
+            for name, collection in CATALOGS.items() if collection in loaded
+        ]
+
+    async def _verify_schema(self, collection: str | None = None) -> None:
+        """Checked once per process and collection before its first query: an
+        index without the IDF modifier answers normally but ranks incorrectly."""
+        collection = collection or settings.COLLECTION_NAME
+        if collection in self._verified:
             return
-        info = await self.client.get_collection(settings.COLLECTION_NAME)
-        require_compatible(settings.COLLECTION_NAME, info)
+        try:
+            info = await self.client.get_collection(collection)
+        except Exception as exc:
+            if not await self.client.collection_exists(collection):
+                raise CatalogNotLoaded from exc
+            raise
+        require_compatible(collection, info)
         marker = (getattr(info.config, "metadata", None) or {}).get("ingestion")
         if isinstance(marker, dict) and (marker.get("scope") != "full" or marker.get("status") != "complete"):
             logger.warning(
-                f"Collection '{settings.COLLECTION_NAME}' does not hold a complete catalog "
+                f"Collection '{collection}' does not hold a complete catalog "
                 f"(dataset={marker.get('dataset')}, scope={marker.get('scope')}, status={marker.get('status')})."
             )
-        self._schema_verified = True
+        self._verified = self._verified | {collection}
 
     # ── Vector Generation ─────────────────────────────────
     @traceable(name="query_embedding", run_type="chain")
@@ -146,6 +171,7 @@ class ProductSearchService:
         sparse_vector: dict,
         limit: int,
         query_filter: Filter | None = None,
+        collection: str | None = None,
     ) -> list[dict]:
         prefetch = [
             Prefetch(
@@ -166,7 +192,7 @@ class ProductSearchService:
         ]
 
         results = await self.client.query_points(
-            collection_name=settings.COLLECTION_NAME,
+            collection_name=collection or settings.COLLECTION_NAME,
             prefetch=prefetch,
             query=RrfQuery(rrf=Rrf(k=QDRANT_RRF_K)),
             # Fetch every fused candidate so that a tie at the cut-off is
@@ -183,9 +209,11 @@ class ProductSearchService:
 
     # ── Dense-only query (fallback path building block) ──────
     @traceable(name="dense_retrieval", run_type="retriever")
-    async def _dense_query(self, dense_vector: list[float], limit: int, query_filter: Filter | None = None) -> list[dict]:
+    async def _dense_query(
+        self, dense_vector: list[float], limit: int, query_filter: Filter | None = None, collection: str | None = None,
+    ) -> list[dict]:
         response = await self.client.query_points(
-            collection_name=settings.COLLECTION_NAME,
+            collection_name=collection or settings.COLLECTION_NAME,
             query=dense_vector,
             using=DENSE_VECTOR_NAME,
             limit=limit,
@@ -196,9 +224,11 @@ class ProductSearchService:
 
     # ── Sparse-only query (fallback path building block) ─────
     @traceable(name="sparse_retrieval", run_type="retriever")
-    async def _sparse_query(self, sparse_vector: dict, limit: int, query_filter: Filter | None = None) -> list[dict]:
+    async def _sparse_query(
+        self, sparse_vector: dict, limit: int, query_filter: Filter | None = None, collection: str | None = None,
+    ) -> list[dict]:
         response = await self.client.query_points(
-            collection_name=settings.COLLECTION_NAME,
+            collection_name=collection or settings.COLLECTION_NAME,
             query=SparseVector(
                 indices=sparse_vector["indices"],
                 values=sparse_vector["values"],
@@ -222,41 +252,48 @@ class ProductSearchService:
         sparse_vector: dict,
         limit: int,
         query_filter: Filter | None = None,
+        collection: str | None = None,
     ) -> list[dict]:
         dense_hits, sparse_hits = await asyncio.gather(
-            self._dense_query(dense_vector, CANDIDATE_DEPTH, query_filter),
-            self._sparse_query(sparse_vector, CANDIDATE_DEPTH, query_filter),
+            self._dense_query(dense_vector, CANDIDATE_DEPTH, query_filter, collection),
+            self._sparse_query(sparse_vector, CANDIDATE_DEPTH, query_filter, collection),
         )
         return self._rrf_fusion(dense_hits, sparse_hits, limit)
 
     # ── Public Entry Point ────────────────────────────────
     @traceable(name="hybrid_retrieval", run_type="retriever")
-    async def search(self, query: str, limit: int = 5, filters: ProductFilters | None = None) -> list[dict]:
+    async def search(
+        self, query: str, limit: int = 5, filters: ProductFilters | None = None, collection: str | None = None,
+    ) -> list[dict]:
         try:
             return await asyncio.wait_for(
-                self._search(query, limit, filters), settings.SEARCH_TIMEOUT_SECONDS,
+                self._search(query, limit, filters, collection), settings.SEARCH_TIMEOUT_SECONDS,
             )
         except IncompatibleCollectionError as exc:
             logger.error(str(exc))
             raise DependencyUnavailable("Product search service") from exc
+        except CatalogNotLoaded:
+            raise
         except Exception as exc:
             logger.warning("Product retrieval is unavailable.")
             raise DependencyUnavailable("Product search service") from exc
 
-    async def _search(self, query: str, limit: int, filters: ProductFilters | None) -> list[dict]:
-        await self._verify_schema()
+    async def _search(
+        self, query: str, limit: int, filters: ProductFilters | None, collection: str | None,
+    ) -> list[dict]:
+        await self._verify_schema(collection)
         dense_vector, sparse_vector = await self._vectorize_query(query)
         query_filter = build_product_filter(filters)
 
         try:
             results = await self._native_fusion_search(
-                dense_vector, sparse_vector, limit, query_filter
+                dense_vector, sparse_vector, limit, query_filter, collection
             )
             logger.info(f"Native RRF fusion used for query: '{query}'")
         except Exception as e:
             logger.warning(f"Native fusion failed ({e}), falling back to Python RRF.")
             results = await self._fallback_fusion_search(
-                dense_vector, sparse_vector, limit, query_filter
+                dense_vector, sparse_vector, limit, query_filter, collection
             )
 
         return results

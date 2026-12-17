@@ -199,7 +199,7 @@ class TestLimitedRun:
         service = ProductSearchService.__new__(ProductSearchService)
         service.client = Client()
         await service._verify_schema()
-        assert service._schema_verified
+        assert service._verified == {settings.COLLECTION_NAME}
 
 
 class TestInterruption:

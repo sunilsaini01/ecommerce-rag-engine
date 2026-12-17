@@ -10,10 +10,13 @@ from src.backend.models.api_schemas import (
     TimingBreakdown,
     AskResponseEnvelope,
     ProductDetails,
+    CatalogsResponse,
 )
 from src.backend.services.search import ProductSearchService
 from src.backend.services.cache import CacheService
+from src.backend.services.catalogs import collection_for
 from src.backend.services.llm import LLMService, NO_MATCH_MESSAGE
+from src.backend.services.price_query import add_price_limits
 from src.backend.services.rag_pipeline import run_rag_pipeline
 from src.backend.api.security import verify_api_key, enforce_rate_limit
 from src.backend.observability.tracing import langsmith_extra
@@ -35,6 +38,12 @@ def get_llm_service(request: Request) -> LLMService:
     return request.app.state.llm_service
 
 
+# ── /catalogs Endpoint ────────────────────────────────────
+@router.get("/catalogs", response_model=CatalogsResponse, dependencies=[Depends(verify_api_key)])
+async def list_catalogs(service: ProductSearchService = Depends(get_search_service)) -> CatalogsResponse:
+    return CatalogsResponse(catalogs=await service.available_catalogs())
+
+
 # ── /search Endpoint ──────────────────────────────────────
 @router.post(
     "/search",
@@ -46,11 +55,14 @@ async def search_products(
     service: ProductSearchService = Depends(get_search_service),
 ) -> SearchResponseEnvelope:
     start = time.perf_counter()
+    collection = collection_for(request.catalog)
+    filters = add_price_limits(request.q, request.filters, collection)
 
     raw_results = await service.search(
         query=request.q,
         limit=request.limit,
-        filters=request.filters,
+        filters=filters,
+        collection=collection,
         langsmith_extra=langsmith_extra(
             tags=["endpoint:search"],
             endpoint="/api/v1/search",
@@ -76,6 +88,7 @@ async def search_products(
     return SearchResponseEnvelope(
         results=results,
         latency_ms=round(latency_ms, 2),
+        applied_filters=filters,
     )
 
 
@@ -92,13 +105,16 @@ async def ask_products(
     cache_service: CacheService = Depends(get_cache_service),
     llm_service: LLMService = Depends(get_llm_service),
 ) -> AskResponseEnvelope:
+    collection = collection_for(request.catalog)
+    filters = add_price_limits(request.q, request.filters, collection)
     result = await run_rag_pipeline(
         query=request.q,
         limit=request.limit,
         search_service=search_service,
         cache_service=cache_service,
         llm_service=llm_service,
-        filters=request.filters,
+        filters=filters,
+        collection=collection,
         langsmith_extra=langsmith_extra(
             tags=["endpoint:ask"],
             endpoint="/api/v1/ask",
@@ -114,4 +130,5 @@ async def ask_products(
         source=result["source"],
         retrieved_products=[RetrievedProduct(**p) for p in result["retrieved_products"]],
         timing=TimingBreakdown(**result["timing"]),
+        applied_filters=filters,
     )

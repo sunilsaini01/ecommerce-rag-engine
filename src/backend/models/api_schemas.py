@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -35,6 +35,8 @@ class ProductAttributes(BaseModel):
     # True when the catalog has no real price and the value was generated for
     # demonstration (WANDS). Never present such a price as a fact.
     price_is_synthetic: bool = False
+    # When a real price was collected, if that is known ("2023").
+    price_as_of: str | None = None
 
 
 class ProductDetails(ProductAttributes):
@@ -49,6 +51,8 @@ class SearchQueryRequest(BaseModel):
     q: str = Field(..., min_length=1, max_length=200)
     limit: int = Field(default=5, ge=1, le=20)
     filters: ProductFilters | None = None
+    # Omitted: the collection configured as COLLECTION_NAME.
+    catalog: Literal["sample", "furniture", "electronics"] | None = None
 
     @field_validator("q", mode="before")
     @classmethod
@@ -69,6 +73,17 @@ class ProductSearchResult(ProductDetails):
 class SearchResponseEnvelope(BaseModel):
     results: list[ProductSearchResult]
     latency_ms: float
+    # What was applied, including price limits read from the question.
+    applied_filters: ProductFilters | None = None
+
+
+class CatalogInfo(BaseModel):
+    name: str
+    is_default: bool
+
+
+class CatalogsResponse(BaseModel):
+    catalogs: list[CatalogInfo]
 
 
 # ── Diagnostic fields for /ask endpoint ──────────────────
@@ -93,3 +108,4 @@ class AskResponseEnvelope(BaseModel):
     source: str
     retrieved_products: list[RetrievedProduct]
     timing: TimingBreakdown
+    applied_filters: ProductFilters | None = None

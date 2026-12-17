@@ -46,3 +46,4 @@ data/reports/
 # Downloaded datasets and the local embedding cache
 data/wands/
 data/cache/
+data/electronics/

@@ -100,7 +100,7 @@ def build_controlled_collection(client, name, dense_order, sparse_order):
 
 def make_search_service(sync_client):
     service = _make_service()
-    service._schema_verified = True
+    service._verified = {settings.COLLECTION_NAME}
     service.client = AsyncMock()
     service.client.query_points.side_effect = lambda **kwargs: sync_client.query_points(**kwargs)
     return service
