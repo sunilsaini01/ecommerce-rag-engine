@@ -18,9 +18,9 @@ from config.settings import settings
 from src.backend.services.cache import config_fingerprint
 from src.backend.services.search import ProductSearchService
 from src.ingestion import ingest, pipeline, wands
-from src.ingestion.embedding_cache import decode_dense, decode_sparse, encode_dense, encode_sparse
+from src.ingestion.embedding_cache import EmbeddingCache, decode_dense, decode_sparse, encode_dense, encode_sparse
 from src.ingestion.wands import EXPECTED_COLUMNS
-from tests.helpers import FakeEmbedder
+from tests.helpers import FakeEmbedder, collection_info
 from tests.helpers import wands_row as row
 
 COLLECTION = ingest.WANDS_COLLECTION
@@ -188,6 +188,20 @@ class TestLimitedRun:
         assert any("complete catalog" in message for message in messages) is warned
 
 
+    @pytest.mark.parametrize("marker", ["text", ["list"], 5])
+    async def test_malformed_marker_does_not_break_search(self, marker):
+        class Client:
+            async def get_collection(self, name):
+                info = collection_info()
+                info.config.metadata = {"ingestion": marker}
+                return info
+
+        service = ProductSearchService.__new__(ProductSearchService)
+        service.client = Client()
+        await service._verify_schema()
+        assert service._schema_verified
+
+
 class TestInterruption:
     @pytest.mark.parametrize("failure,expected_code,status", [
         (KeyboardInterrupt(), 130, "interrupted"), (ConnectionError(), 1, "failed"),
@@ -256,6 +270,26 @@ class TestRetries:
         code, report = env.run()
         assert code == 0 and report["this_run"]["upsert_retries"] == 2
 
+    def test_transient_failures_after_the_upload_recover(self, env, monkeypatch):
+        failing = {"count", "update_collection"}
+
+        def fail_once_after_upload(name):
+            original = getattr(env.client, name)
+
+            def call(*args, **kwargs):
+                if name in failing and env.client.collection_exists(COLLECTION) and len(env.client.scroll(COLLECTION)[0]) == 5:
+                    failing.remove(name)
+                    raise ConnectionError
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(env.client, name, call)
+
+        fail_once_after_upload("count")
+        fail_once_after_upload("update_collection")
+        code, report = env.run()
+        assert code == 0 and not failing
+        assert report["status"] == "completed" and env.marker()["status"] == "complete"
+
     @pytest.mark.parametrize("error,attempts", [(ConnectionError(), pipeline.MAX_ATTEMPTS), (ValueError("bad"), 1)])
     def test_only_transient_errors_are_retried_and_only_so_often(self, error, attempts, monkeypatch):
         monkeypatch.setattr(pipeline.time, "sleep", lambda _: None)
@@ -286,13 +320,27 @@ class TestEmbeddingCache:
         assert FakeEmbedder.texts == []
         assert env.client.retrieve(COLLECTION, [0])[0].payload["rating"] == 1.0
 
+    @pytest.mark.parametrize("operation", ["get", "put"])
+    def test_cache_failure_does_not_stop_the_run(self, env, monkeypatch, operation):
+        def fail(*args):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(EmbeddingCache, operation, fail)
+        code, report = env.run()
+        assert code == 0 and env.count() == 5
+        assert "disk I/O error" in report["embedding_cache_error"]
+
     @pytest.mark.parametrize("kind,dense_recomputed", [("dense", 5), ("sparse", 0)])
     def test_model_change_invalidates_only_that_model(self, env, monkeypatch, kind, dense_recomputed):
         env.run()
         identities = pipeline.embedding_identities()
         identities[kind]["model"] = "another-model"
         monkeypatch.setattr(pipeline, "embedding_identities", lambda: identities)
-        _, report = env.run()
+        code, report = env.run()
+        assert code == 1 and "different configuration" in report["error"]
+        assert env.marker()["status"] == "complete"
+        code, report = env.run("--rebuild")
+        assert code == 0
         assert len(FakeEmbedder.texts) == dense_recomputed
         assert report["embedding_cache"][kind]["computed"] == 5
 
@@ -345,6 +393,14 @@ class TestEmbeddingCache:
 
 
 class TestCollectionProtection:
+    def test_second_run_on_the_same_collection_is_refused(self, env):
+        with pipeline.collection_lock(COLLECTION, env.cache.parent):
+            code, report = env.run()
+            assert code == 1 and "already running" in report["error"]
+            assert not env.client.collection_exists(COLLECTION)
+            assert env.run("--limit", "2")[0] == 0  # goes to another collection
+        assert env.run()[0] == 0
+
     def test_wands_never_touches_an_unmarked_collection(self, env):
         env.client.create_collection(
             "shop", vectors_config=pipeline.dense_vectors_config(),
@@ -385,6 +441,12 @@ class TestCollectionProtection:
 
 
 class TestSource:
+    def test_source_changed_during_a_run_is_not_ingested(self, env):
+        """The report's checksum must describe the products that were loaded."""
+        source = wands.WandsSource(env.data_dir)
+        (env.data_dir / "product.csv").write_text("changed")
+        assert len(list(source.records())) == 5
+
     def test_validate_only_does_not_need_qdrant_or_models(self, env, monkeypatch):
         monkeypatch.setattr(ingest, "get_client", None)
         monkeypatch.setattr(ingest, "ProductEmbedder", None)

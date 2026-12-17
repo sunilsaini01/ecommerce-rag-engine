@@ -12,6 +12,9 @@ import hashlib
 import json
 import os
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,33 +58,44 @@ def _is_retryable(exc: httpx.HTTPError) -> bool:
     return True
 
 
+@contextmanager
+def _temporary_path(destination: Path) -> Iterator[Path]:
+    """A name no other process uses, removed again unless it was published."""
+    temporary = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.part")
+    try:
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def fetch(client: httpx.Client, url: str, destination: Path, expected_sha256: str) -> None:
     """Stream to a temporary file, verify, then move into place atomically."""
-    temporary = destination.with_name(destination.name + ".part")
+    with _temporary_path(destination) as temporary:
+        _download(client, url, temporary, destination.name)
+        actual = sha256_file(temporary)
+        if actual != expected_sha256:
+            raise DownloadError(
+                f"Checksum mismatch for {url}: expected {expected_sha256}, got {actual}. "
+                "The file was discarded."
+            )
+        os.replace(temporary, destination)
+
+
+def _download(client: httpx.Client, url: str, path: Path, name: str) -> None:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             with client.stream("GET", url) as response:
                 response.raise_for_status()
-                with open(temporary, "wb") as f:
+                with open(path, "wb") as f:
                     for chunk in response.iter_bytes(CHUNK_SIZE):
                         f.write(chunk)
-            break
+            return
         except httpx.HTTPError as exc:
-            temporary.unlink(missing_ok=True)
             if attempt == MAX_ATTEMPTS or not _is_retryable(exc):
                 raise DownloadError(f"Could not download {url}: {type(exc).__name__}: {exc}") from exc
             delay = 2 ** attempt
-            logger.warning(f"Download of {destination.name} failed ({type(exc).__name__}); retrying in {delay}s.")
+            logger.warning(f"Download of {name} failed ({type(exc).__name__}); retrying in {delay}s.")
             time.sleep(delay)
-
-    actual = sha256_file(temporary)
-    if actual != expected_sha256:
-        temporary.unlink()
-        raise DownloadError(
-            f"Checksum mismatch for {url}: expected {expected_sha256}, got {actual}. "
-            "The file was discarded."
-        )
-    os.replace(temporary, destination)
 
 
 def verify(data_dir: Path) -> dict[str, str]:
@@ -108,9 +122,9 @@ def write_manifest(data_dir: Path) -> None:
             for name, (source, expected) in FILES.items()
         },
     }
-    temporary = data_dir / (MANIFEST_NAME + ".part")
-    temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    os.replace(temporary, data_dir / MANIFEST_NAME)
+    with _temporary_path(data_dir / MANIFEST_NAME) as temporary:
+        temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(temporary, data_dir / MANIFEST_NAME)
 
 
 def download(data_dir: Path, force: bool = False) -> None:

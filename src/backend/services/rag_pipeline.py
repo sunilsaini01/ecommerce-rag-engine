@@ -16,7 +16,7 @@ from src.backend.services.search import ProductSearchService
 from src.backend.services.cache import CacheService, encode_cached_response
 from src.backend.services.llm import GenerationResult, LLMService, NO_MATCH_MESSAGE
 from src.backend.services.context_builder import build_context, disclose_synthetic_prices
-from src.backend.models.api_schemas import ProductAttributes, ProductFilters
+from src.backend.models.api_schemas import ProductDetails, ProductFilters
 from src.backend.observability.tracing import traceable, only_fields
 
 
@@ -102,7 +102,7 @@ async def run_rag_pipeline(
             "category": r.get("category", ""),
             "price": r.get("price", 0.0),
             "rrf_score": round(r["score"], 6),
-            **ProductAttributes.model_validate(r).model_dump(),
+            **ProductDetails.model_validate(r).model_dump(),
         }
         for r in raw_results
     ]

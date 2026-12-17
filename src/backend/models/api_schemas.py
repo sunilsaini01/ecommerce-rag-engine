@@ -37,6 +37,14 @@ class ProductAttributes(BaseModel):
     price_is_synthetic: bool = False
 
 
+class ProductDetails(ProductAttributes):
+    """Fields returned to API clients but not added to the LLM context."""
+
+    product_classes: list[str] = Field(default_factory=list)
+    category_path: list[str] = Field(default_factory=list)
+    rating_count: int | None = None
+
+
 class SearchQueryRequest(BaseModel):
     q: str = Field(..., min_length=1, max_length=200)
     limit: int = Field(default=5, ge=1, le=20)
@@ -49,7 +57,7 @@ class SearchQueryRequest(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
-class ProductSearchResult(ProductAttributes):
+class ProductSearchResult(ProductDetails):
     id: str | int
     title: str
     description: str
@@ -65,7 +73,7 @@ class SearchResponseEnvelope(BaseModel):
 
 # ── Diagnostic fields for /ask endpoint ──────────────────
 
-class RetrievedProduct(ProductAttributes):
+class RetrievedProduct(ProductDetails):
     id: str | int
     title: str
     category: str

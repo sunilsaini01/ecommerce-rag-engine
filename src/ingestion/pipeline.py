@@ -10,9 +10,12 @@ import importlib.metadata
 import itertools
 import json
 import os
+import re
+import sqlite3
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -140,8 +143,33 @@ def check_target(target: Target, marker: dict[str, Any] | None, points: int) -> 
         refuse("it holds a full load, which a limited run must not relabel or partly overwrite.")
     if marker.get("revision") != target.revision:
         refuse(f"it holds revision {marker.get('revision')}, and products removed since then would remain.")
-    if target.scope == LIMITED and marker.get("config_hash") != target.config_hash:
-        refuse("it was built with a different embedding configuration, and a limited run would mix the two.")
+    if marker.get("config_hash") != target.config_hash:
+        # A full run would replace every vector, but only if it finishes.
+        refuse("it was built with a different configuration, and an interrupted run would leave the two mixed.")
+
+
+@contextmanager
+def collection_lock(collection: str, directory: Path) -> Iterator[None]:
+    """Keep a second ingestion on this machine out of the same collection.
+
+    An open SQLite transaction serves as the lock because the operating system
+    releases it when the process ends, however it ends; the file itself stays.
+    Runs on different machines are not coordinated."""
+    directory.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r"[^\w.-]", "_", collection)
+    connection = sqlite3.connect(directory / f"{name}.lock", timeout=0, isolation_level=None)
+    try:
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            raise CollectionGuardError(
+                f"Another ingestion into '{collection}' is already running. Nothing was changed."
+            ) from exc
+        yield
+    finally:
+        connection.close()
 
 
 def prepare_collection(client: QdrantClient, target: Target, rebuild: bool, rebuild_any: bool = False) -> None:
@@ -233,7 +261,9 @@ def ingest_records(client: QdrantClient, collection: str, records: Iterable[Prod
             stats.operations, "Point verification",
         )
         stats.verified += len(found)
-    stats.points_total = client.count(collection, exact=True).count
+    stats.points_total = with_retries(
+        lambda: client.count(collection, exact=True).count, stats.operations, "Point count",
+    )
     stats.points_not_in_run = stats.points_total - stats.verified
     if not (expected == stats.uploaded == len(set(point_ids)) == stats.verified):
         raise IncompleteIngestionError(

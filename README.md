@@ -299,6 +299,7 @@ Vectors are stored in `data/cache/embeddings.sqlite3`, keyed by the SHA-256 of t
 - Each batch is committed before it is uploaded, so stopping a run loses at most one batch of embedding work.
 - Changed text or a changed model is embedded again; everything else is reused. Dense and sparse vectors are cached separately.
 - Entries are checked by checksum, size and value range, and recomputed if damaged. An unreadable cache file is set aside, not deleted.
+- If the cache fails during a run, the run continues without it and the report gives the reason in `embedding_cache_error`.
 - Sparse vectors are stored without IDF, which Qdrant computes per collection.
 
 It is safe to delete the cache; the next run recomputes it.
@@ -309,6 +310,9 @@ Each collection records its dataset, revision, scope and status in its Qdrant me
 
 - It stays `in_progress` until every product has been found in Qdrant. The backend logs a warning when it serves a limited or unfinished collection.
 - Ingestion refuses to mix datasets or revisions, to write WANDS into a collection of unknown origin, and to run a limited load into a full collection.
+- It also refuses a collection built with other embedding models, text rules or price settings. `--rebuild` replaces it, reusing every cached vector that still applies.
+- Only one ingestion per collection can run at a time on one machine. Runs on different machines are not coordinated.
+- Loading into the collection the application is using is visible right away, so searches can see old and new products until it finishes.
 - Temporary Qdrant errors are retried up to four times. Permanent ones fail immediately.
 - **Upserts never delete.** Products that disappear from a source stay in the collection until a `--rebuild`. The report counts them as `points_not_in_this_run`.
 
