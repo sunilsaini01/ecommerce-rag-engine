@@ -530,6 +530,65 @@ python -m src.evaluation.eval_v2 --ground-truth src/evaluation/ground_truth_100.
 
 `--gate` requires both the overall and per-level thresholds in `src/evaluation/thresholds.json`. All ten levels must be present, each with the minimum number of cases set there. Missing levels, missing required metrics and failed requests fail the gate. Ambiguous queries are gated on Hit Rate, MRR and NDCG rather than Recall, because they can have more relevant products than K.
 
+## Retrieval Benchmark
+
+`src/evaluation/retrieval_benchmark.py` measures search on the two large catalogs with their human ratings. It goes through the API's own retrieval code, only reads from Qdrant and never calls the LLM, so it costs no Groq requests. It turns LangSmith tracing off for its own run.
+
+```bash
+python -m src.evaluation.retrieval_benchmark --dataset wands         # about 1 minute
+python -m src.evaluation.retrieval_benchmark --dataset electronics   # about 3 minutes
+```
+
+It refuses to run unless the collection holds the complete catalog that the ratings belong to (dataset, revision, point count and completion marker). `--max-queries N` is for a quick check and marks the report as a partial run. Each run writes `data/reports/retrieval_<dataset>_<time>.json` with every query's scores and top 10.
+
+### How it scores
+
+- **Ratings.** WANDS: Exact 1, Partial 0.5, Irrelevant 0. ESCI: Exact 1, Substitute 0.1, Complement 0.01, Irrelevant 0. These are the gains published with each dataset. Where WANDS rated the same pair differently (14 pairs), the lower rating is kept.
+- **Queries.** WANDS: 479 of 480 (one has no relevant product). Electronics: the 2,434 queries with at least five rated products in this catalog, one of them exact.
+- **NDCG@10** uses the graded ratings. **Hit@5** and **MRR@10** count exact matches only. An unrated product counts as not relevant.
+- **Rated in top 10** shows how much of what was returned has a rating at all. When it is low, the scores understate quality: some unrated results may be fine.
+- **Rated products only** (electronics): ranks just the rated products of each query, so unrated products cannot affect the result. Random order already scores well on so few products, so it is shown beside it. The 1,044 queries whose ratings are all Exact are left out, because every order scores 1.
+- **Best possible**: the NDCG@10 a perfect reordering of the 40 hybrid candidates would reach, i.e. the ceiling for a reranker.
+- Differences come with a 95% bootstrap interval over queries (2,000 resamples). An interval that includes 0 means no measurable difference.
+- Price limits in a question ("under $25") are applied as the API applies them. 2 electronics queries had one.
+
+### Results
+
+Measured on 2026-12-18 against the local collections `ecommerce_wands` (42,994 products) and `ecommerce_electronics` (17,631), with the settings in this repository (candidate depth 20 per method, RRF k 60). Reports: `data/reports/retrieval_wands_20261217T221941Z.json` and `retrieval_electronics_20261217T222204Z.json` (not committed).
+
+**Furniture (WANDS), 479 queries** (Hit@5 and MRR@10 over the 379 that have an exact match)
+
+| | NDCG@10 | Hit@5 | MRR@10 | Rated in top 10 |
+|---|---|---|---|---|
+| Meaning (dense) | 0.725 | 0.807 | 0.688 | 0.815 |
+| Keywords (sparse) | 0.701 | 0.831 | 0.730 | 0.808 |
+| **Hybrid (served)** | **0.742** | **0.839** | **0.739** | 0.831 |
+
+**Electronics (ESCI), 2,434 queries**
+
+| | NDCG@10 | Hit@5 | MRR@10 | Rated in top 10 |
+|---|---|---|---|---|
+| Meaning (dense) | 0.453 | 0.726 | 0.561 | 0.303 |
+| Keywords (sparse) | 0.426 | 0.674 | 0.518 | 0.299 |
+| **Hybrid (served)** | **0.485** | **0.757** | **0.593** | 0.324 |
+
+Rated products only, NDCG@10 over 1,390 queries: random 0.801, keywords 0.882, meaning 0.897, hybrid 0.898.
+
+| NDCG@10 difference | Furniture | Electronics |
+|---|---|---|
+| hybrid − meaning | +0.017 [+0.005, +0.028] | +0.032 [+0.024, +0.039] |
+| hybrid − keywords | +0.041 [+0.029, +0.053] | +0.058 [+0.051, +0.066] |
+| hybrid − meaning, rated products only | | +0.001 [−0.004, +0.005] |
+| best possible (perfect reordering) | 0.915 | 0.797 |
+
+What this shows:
+
+- **Hybrid is the best of the three on both catalogs.** Its NDCG@10 lead is outside the noise everywhere. On furniture its Hit@5 and MRR@10 are level with keyword search (both intervals include 0). On the electronics rated products alone, hybrid and meaning search order equally well, so hybrid's advantage there comes from finding more relevant products, not from ordering them better.
+- **The right products are usually found but placed too low.** A perfect reordering of the same 40 candidates would raise NDCG@10 from 0.742 to 0.915 on furniture and from 0.485 to 0.797 on electronics. A reranker is the next thing worth trying.
+- **Tuning the fusion barely helps.** In a one-off experiment, not part of the tool, every combination of candidate depth (20, 50, 100), RRF k (10, 60) and dense weight (0.3 to 0.7) stayed within +0.021 of the served settings on furniture (best: depth 100) and +0.006 on electronics. The settings were not changed: those gains are small and were measured on the same queries they would be chosen on.
+- **Electronics scores are lower mainly because its ratings are thin**: a median of 7 rated products per query, and only a third of the returned products have a rating. Furniture has a median of 216. The 57 electronics queries with "not" or "without" are hard for every method (hybrid NDCG@10 0.21), because neither search method understands negation.
+- The electronics catalog consists only of products ESCI rated, so it is smaller and more focused than a real store. Compare methods with these numbers, not stores.
+
 ---
 
 ## Testing
@@ -540,6 +599,7 @@ The default run needs no credentials or external services. Tests that do are mar
 - **Retrieval**: RRF math, native/fallback equivalence on controlled rankings, tie-breaking, BM25 query/document encoding, collection schema checks and migration.
 - **Cache**: invalidation by every configuration input, distinct queries and limits, legacy and malformed entries, get/set/TTL (via `fakeredis`).
 - **Evaluation**: hand-calculated metrics, cases with no relevant products, refusal counts, cold/warm latency and cache-hit aggregation, quality gate.
+- **Retrieval benchmark**: graded NDCG by hand, rated-only ranking against random order, rating files (conflicts, filters, changed files), the complete-catalog check, price limits.
 - **RAG pipeline**: cache hit/miss/no-results branches, legacy entries regenerated, hit timings, truncated answers not cached.
 - **API**: `/search` and `/ask` (mocked services, real service objects never constructed), request validation, `X-API-Key` auth on/off, rate limiting.
 - **LLM**: successful generation, retry-then-fail behavior, exact retry count, empty and truncated output.
@@ -705,6 +765,7 @@ ecommerce-rag-engine/
 │       ├── thresholds.json             # documented CI gate thresholds
 │       ├── eval.py                     # legacy suite
 │       ├── eval_v2.py                  # extended suite
+│       ├── retrieval_benchmark.py      # WANDS and electronics, human ratings
 │       └── langsmith_dataset.py
 ├── tests/
 ├── Dockerfile.backend / Dockerfile.frontend / docker-compose.yml
@@ -716,7 +777,7 @@ ecommerce-rag-engine/
 ## Known Limitations
 
 - **Reranking and automatic query understanding are not implemented.** Explicit metadata filtering is implemented; natural-language constraints are not converted into filters, except price limits in the electronics catalog. The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
-- **Retrieval quality on WANDS and the electronics catalog has not been measured.** All evaluation results in this README are for the 100-product sample catalog, and the quality gate only covers that one.
+- **Retrieval on WANDS and the electronics catalog is measured but not gated.** See [Retrieval Benchmark](#retrieval-benchmark). It needs the downloaded data and loaded collections, which CI does not have, so the CI gate still covers only the 100-product sample catalog. Answer quality has not been measured on the large catalogs.
 - **WANDS prices are simulated** (see [Prices are simulated](#prices-are-simulated)).
 - **LLM-as-judge metrics (`faithfulness_semantic`, `answer_relevance`, `context_relevance`) were not run** in the numbers reported above — `--llm-judge` exists, but roughly doubles Groq calls per evaluation run and was left opt-in.
 - **Per-method retrieval attribution (dense vs. sparse) is only available when the Python fallback path runs**, not on the default native-fusion fast path — a genuine Qdrant API constraint, not a tracing gap (see LangSmith section above).
@@ -728,7 +789,6 @@ ecommerce-rag-engine/
 
 In the order the measured evidence in this README actually supports:
 
-1. **Retrieval benchmark on WANDS** using its 480 queries and human relevance judgments.
+1. **Reranking benchmark**: the [Retrieval Benchmark](#retrieval-benchmark) shows the right products are usually among the candidates but ranked too low (NDCG@10 0.742 now, 0.915 with perfect reordering on furniture). Measure a cross-encoder reranker on the same queries, including its latency.
 2. **Filtering scalability**: benchmark payload indexes and automatic constraint extraction on larger catalogs. Explicit price, stock, rating, category, and brand filters are implemented.
-3. **Reranking benchmark** (Part 11) — only after a filtering-capable, larger-catalog baseline exists, per the spec's own "benchmark before adopting" rule; this pass's `by_level` breakdown (e.g. `attribute_based` MRR at 0.75) is exactly the kind of signal that should decide whether reranking is worth its added latency.
-4. **Query understanding** (Part 13) — only after retrieval quality is stably measurable at a larger scale, which now applies.
+3. **Query understanding** (Part 13) — only after retrieval quality is stably measurable at a larger scale, which now applies.
