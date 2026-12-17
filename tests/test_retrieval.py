@@ -14,8 +14,9 @@ from qdrant_client import QdrantClient, models
 from config.settings import settings
 from src.backend.models.api_schemas import SearchQueryRequest
 from src.backend.services.search import CANDIDATE_DEPTH, RRF_K, ProductSearchService, rank_fused
-from src.ingestion import ingest
+from src.ingestion import ingest, pipeline
 from src.ingestion.collection import IncompatibleCollectionError, dense_vectors_config
+from tests.helpers import sample_target
 
 
 def _make_service() -> ProductSearchService:
@@ -213,7 +214,7 @@ class TestRealQdrant:
             }) for i, indices, values in ((1, [1], [1.5]), (2, [2], [1.0]), (3, [1], [1.0]), (4, [1], [1.0]))
         ], wait=True)
         with pytest.raises(IncompatibleCollectionError):
-            ingest.ensure_collection(client)
+            pipeline.prepare_collection(client, sample_target(name), rebuild=False)
 
         def top():
             query = models.SparseVector(indices=[1, 2], values=[1.0, 1.0])
@@ -221,6 +222,6 @@ class TestRealQdrant:
 
         assert top() == 1
         ingest.enable_idf(client)
-        ingest.ensure_collection(client)
+        pipeline.prepare_collection(client, sample_target(name), rebuild=False)
         assert top() == 2  # the rare term now dominates
         assert client.count(name).count == 4

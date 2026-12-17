@@ -11,7 +11,7 @@ from redis.exceptions import RedisError
 from config.settings import settings
 from src.backend.models.api_schemas import ProductFilters, RetrievedProduct
 from src.backend.observability.tracing import traceable
-from src.backend.services.context_builder import CONTEXT_FORMAT_VERSION
+from src.backend.services.context_builder import CONTEXT_FORMAT_VERSION, SYNTHETIC_PRICE_ANSWER_NOTE
 from src.backend.services.llm import generation_config
 from src.backend.services.search import retrieval_config
 
@@ -45,6 +45,7 @@ def config_fingerprint() -> str:
         "prompt_version": settings.PROMPT_VERSION,
         "model": settings.MODEL_VERSION,
         "context_format": CONTEXT_FORMAT_VERSION,
+        "synthetic_price_note": SYNTHETIC_PRICE_ANSWER_NOTE,
         "generation": generation_config(),
         "retrieval": retrieval_config(),
     }

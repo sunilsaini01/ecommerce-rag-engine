@@ -6,6 +6,7 @@ from src.backend.observability.tracing import traceable
 
 DENSE_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 SPARSE_MODEL_NAME = "Qdrant/bm25"
+DENSE_BATCH_SIZE = 32  # affects speed and memory only, not the vectors
 
 
 class ProductEmbedder:
@@ -13,21 +14,20 @@ class ProductEmbedder:
         self.dense_model = TextEmbedding(model_name=DENSE_MODEL_NAME)
         self.sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL_NAME)
 
-    def embed_text_chunks(
-        self, texts: list[str]
-    ) -> tuple[list[list[float]], list[dict[str, Any]]]:
-        """Batch path used by offline ingestion — intentionally untraced,
-        since ingestion is a bulk offline job, not a live RAG request."""
+    # ── Batch paths used by offline ingestion ──
+    # Intentionally untraced: ingestion is a bulk offline job, not a live
+    # RAG request.
+    def embed_dense_documents(self, texts: list[str]) -> list[Any]:
+        return list(self.dense_model.embed(texts, batch_size=DENSE_BATCH_SIZE))
 
-        dense_vectors = list(self.dense_model.embed(texts))
-
-        sparse_results = list(self.sparse_model.embed(texts))
-        sparse_vectors = [
+    def embed_sparse_documents(self, texts: list[str]) -> list[dict[str, Any]]:
+        return [
             {"indices": s.indices.tolist(), "values": s.values.tolist()}
-            for s in sparse_results
+            for s in self.sparse_model.embed(texts)
         ]
 
-        return dense_vectors, sparse_vectors
+    def embed_text_chunks(self, texts: list[str]) -> tuple[list[Any], list[dict[str, Any]]]:
+        return self.embed_dense_documents(texts), self.embed_sparse_documents(texts)
 
     # ── Single-query path used by the online search pipeline ──
     # Split into two functions (rather than reusing embed_text_chunks) so

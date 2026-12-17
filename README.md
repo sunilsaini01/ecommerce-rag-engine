@@ -213,7 +213,121 @@ Numeric catalog IDs are used as Qdrant point IDs only in canonical form. `"001"`
 
 ---
 
-## Product Catalog
+## WANDS Catalog
+
+The main catalog is [Wayfair WANDS](https://github.com/wayfair/WANDS) (MIT license; Chen et al., ECIR 2022). The small sample catalog described in the next section stays available for tests and demos, and is still the default.
+
+| File | Records | Used for |
+|---|---|---|
+| `product.csv` | 42,994 products | ingestion |
+| `query.csv` | 480 queries | kept for evaluation, never read by ingestion |
+| `label.csv` | 233,448 judgments (25,614 Exact, 146,633 Partial, 61,201 Irrelevant) | kept for evaluation, never read by ingestion |
+
+These counts were measured on revision `3b74dcf4ba29`, which the download script pins together with a SHA-256 checksum per file. The files are tab-separated despite their names. `label.csv` contains 1,575 repeated (query, product) pairs, which an evaluation will have to handle.
+
+### Commands
+
+```bash
+# 1. Download: about 96 MB into data/wands/. Rerunning verifies the files and replaces only damaged ones.
+python -m src.ingestion.download_wands
+
+# 2. Validate the whole source. Needs neither Qdrant nor the embedding models.
+python -m src.ingestion.ingest --dataset wands --validate-only
+
+# 3. Try a subset. Goes to its own collection, ecommerce_wands_limited.
+python -m src.ingestion.ingest --dataset wands --limit 500
+
+# 4. Load everything into ecommerce_wands. To resume after an interruption, run the same command again.
+python -m src.ingestion.ingest --dataset wands
+```
+
+Downloaded, validated and indexed are separate states. Downloading says nothing about Qdrant; `--validate-only` reports `status: validated`; only a run that reports `full_catalog_indexed: true` has put the whole catalog in Qdrant and found every point there.
+
+| Option | Effect |
+|---|---|
+| `--dataset sample\|wands` | `sample` is the default, so earlier commands work unchanged |
+| `--data-dir` | WANDS download directory (default `data/wands`) |
+| `--collection` | target collection |
+| `--limit N` | first N valid products only, for debugging |
+| `--batch-size N` | products embedded, cached and upserted per step (default 64) |
+| `--no-cache` | neither read nor write the embedding cache |
+| `--rebuild` (or `--recreate`) | **destructive:** deletes the target collection and all its points first. The embedding cache is kept |
+
+### Using the catalog in the application
+
+Ingestion never changes what the application serves. To switch, set this in `.env` and restart the backend:
+
+```bash
+COLLECTION_NAME=ecommerce_wands
+```
+
+The collection name is part of the answer-cache key, so cached sample answers are not served for WANDS or the other way round. To switch back, restore the old name. If you re-ingest changed products into the collection the application is already using, also set a new `CATALOG_VERSION` (see [Cache Correctness](#cache-correctness-part-14)).
+
+### Field mapping
+
+| WANDS | Application | If missing |
+|---|---|---|
+| `product_id` | `id`, also the Qdrant point ID | row rejected |
+| `product_name` | `title` | row rejected |
+| `product_description` | `description` | empty string |
+| `category hierarchy` | `category_path`; its first level is `category` | empty list; `category` is `Unknown` |
+| `product_class` | `product_classes` (split at `\|`) | empty list |
+| `average_rating`, `rating_count`, `review_count` | `rating`, `rating_count`, `review_count` | null, never 0 |
+| `product_features` | `source_attributes` (complete), `specifications`, `colors`, `sizes`, `features` | empty |
+| not in the source | `brand`, `stock`, `availability`, `discount` | always null |
+
+- `metadata.missing_fields` lists the gaps of each product. In the source, 6,008 products have no description, 9,452 no ratings, 2,852 no class and 1,556 no category.
+- **Attributes:** products have up to 403, mostly compliance and packaging flags. The complete set is stored as `source_attributes`. The API and the LLM get a curated subset as `specifications`. The source gives no units for dimensions and weights, so none are shown.
+- Values without a name (50,491) and fragments without a separator (10) are kept in `unlabeled_attributes`.
+- **Malformed rows** are rejected with a reason: wrong column count, or a number that is malformed or out of range. For **duplicate IDs**, the first row wins. Both checks cover the whole file. The pinned revision has neither: all 42,994 products are valid.
+- Source text is stored as it is, including tokenized punctuation (`7 qt .`) and 72 products with garbled characters (`itâ€™s`).
+
+### Prices are simulated
+
+WANDS contains no prices, and the application needs one, so each product gets a value between $10.99 and $999.99 derived from a SHA-256 of its ID (method `sha256-uniform-v1`, seed 42). **These are not Wayfair prices and have no relation to the product**: a lamp can cost more than a sofa. Price filters work mechanically but their results mean nothing.
+
+Every such product carries `price_is_synthetic: true` in Qdrant, `/search` and `/ask`. The LLM sees the price labelled as simulated, Streamlit shows a notice, and the backend appends a note to every answer that quotes a price, because the LLM was observed to leave the label out.
+
+### Embedded text
+
+`Title | Class | Category | Attributes | Description`, in that order and without missing fields. Each part has its own limit (300, 150, 200, 300 and 500 characters, cut at word boundaries), so a long description cannot displace the title. Attributes are up to three values each of type, color, style, material, shape, pattern, finish, theme, location, features and size. The longest text in the catalog is 254 tokens, within the dense model's 512-token limit. Prices, ratings, IDs, search queries and relevance labels are never embedded.
+
+### Embedding cache and resuming
+
+Vectors are stored in `data/cache/embeddings.sqlite3`, keyed by the SHA-256 of the exact text and the identity of the model (name, encoding parameters, FastEmbed version). This is unrelated to the Redis answer cache.
+
+- Each batch is committed before it is uploaded, so stopping a run loses at most one batch of embedding work.
+- Changed text or a changed model is embedded again; everything else is reused. Dense and sparse vectors are cached separately.
+- Entries are checked by checksum, size and value range, and recomputed if damaged. An unreadable cache file is set aside, not deleted.
+- Sparse vectors are stored without IDF, which Qdrant computes per collection.
+
+It is safe to delete the cache; the next run recomputes it.
+
+### Safeguards
+
+Each collection records its dataset, revision, scope and status in its Qdrant metadata (needs Qdrant 1.16 or later).
+
+- It stays `in_progress` until every product has been found in Qdrant. The backend logs a warning when it serves a limited or unfinished collection.
+- Ingestion refuses to mix datasets or revisions, to write WANDS into a collection of unknown origin, and to run a limited load into a full collection.
+- Temporary Qdrant errors are retried up to four times. Permanent ones fail immediately.
+- **Upserts never delete.** Products that disappear from a source stay in the collection until a `--rebuild`. The report counts them as `points_not_in_this_run`.
+
+Every run writes `data/reports/ingestion_run_<dataset>_<scope>_<time>.json` with provenance, counts, rejections, cache statistics, configuration and timing. In it, `embedded` counts products that were given a vector, whether cached or new; `embedding_cache.dense.computed` counts the new ones. `duplicate` is part of `rejected`. A process that is killed outright cannot write a report, but its collection stays `in_progress`.
+
+### Measured ingestion
+
+One full load on 2026-12-16: Intel Core i5-12500H laptop (CPU only, on mains power, also used for other work), 16 GB RAM, Windows 11, local Qdrant 1.18.3 in Docker. All 42,994 products were indexed and found in Qdrant, with no rejections, retries or failures.
+
+| Run | Newly embedded texts | Ingestion time | Products/s |
+|---|---|---|---|
+| Full load, resumed after a forced stop at 1,856 products | 41,126 | 25 min 19 s | 28 |
+| Same command again | 0 | 43 s | 1,007 |
+
+Nearly all of the first run is dense embedding on the CPU. Speed varied between about 11 and 28 products/s during the day, so expect 25 to 65 minutes on similar hardware. The embedding cache takes about 127 MB.
+
+---
+
+## Sample Product Catalog
 
 ### Schema (Part 8)
 
@@ -231,7 +345,7 @@ python -m src.ingestion.catalog_generator --target 100 --seed 42 --output data/r
 python -m src.ingestion.ingest --data-path data/raw/products_100.json --catalog-version stage-100 --recreate
 ```
 
-**Catalog stages actually generated in this pass: 39 → 100.** 250/500/1000 are **not** generated yet — the generator supports them (add more families to `FAMILIES`, run with `--target 250` etc.), but each stage is meant to be ingested and evaluated before moving to the next, per the spec's own "don't blindly increase products" rule. This is documented as the next step, not claimed as done.
+**Catalog stages actually generated in this pass: 39 → 100.** Larger synthetic stages are no longer planned: WANDS replaces them as the main catalog.
 
 | | Before (39) | After (100) |
 |---|---|---|
@@ -505,11 +619,19 @@ ecommerce-rag-engine/
 ├── config/settings.py
 ├── data/
 │   ├── raw/{sample_products.json, products_100.json}
+│   ├── wands/                      # downloaded, gitignored
+│   ├── cache/                      # embedding cache, gitignored
 │   └── reports/                    # generated, gitignored
 ├── src/
 │   ├── ingestion/
 │   │   ├── schemas.py              # ProductRecord + validate_catalog + IngestionReport
 │   │   ├── catalog_generator.py    # deterministic family/variant catalog generator
+│   │   ├── download_wands.py       # pinned, checksummed WANDS download
+│   │   ├── wands.py                # WANDS mapping, simulated prices, embedding text
+│   │   ├── embedding_cache.py      # SQLite document-embedding cache
+│   │   ├── pipeline.py             # batches, retries, collection markers, reports
+│   │   ├── points.py               # product -> Qdrant point
+│   │   ├── collection.py           # shared Qdrant schema
 │   │   ├── embedder.py
 │   │   └── ingest.py
 │   ├── backend/
@@ -541,10 +663,11 @@ ecommerce-rag-engine/
 ## Known Limitations
 
 - **Reranking and automatic query understanding are not implemented.** Explicit metadata filtering is implemented; natural-language constraints are not automatically converted into filters. The spec explicitly gates these on having a stable larger-catalog baseline — this pass produced exactly that baseline (100-product catalog + full metric suite), so they're now well-defined next steps rather than guesses.
-- **Catalog stages 250/500/1000 don't exist yet.** The generator supports them; each stage should be ingested and evaluated before the next per the spec's staged-growth rule.
+- **Retrieval quality on WANDS has not been measured.** All evaluation results in this README are for the 100-product sample catalog, and the quality gate only covers that one.
+- **WANDS prices are simulated** (see [Prices are simulated](#prices-are-simulated)).
 - **LLM-as-judge metrics (`faithfulness_semantic`, `answer_relevance`, `context_relevance`) were not run** in the numbers reported above — `--llm-judge` exists, but roughly doubles Groq calls per evaluation run and was left opt-in.
 - **Per-method retrieval attribution (dense vs. sparse) is only available when the Python fallback path runs**, not on the default native-fusion fast path — a genuine Qdrant API constraint, not a tracing gap (see LangSmith section above).
-- **GitHub Actions CI has not actually been run yet.** `.github/workflows/ci.yml` exists and its steps were verified by running the equivalent commands locally, but no push has been made from this session to trigger a real workflow run.
+- **The live evaluation has not been confirmed on GitHub Actions.** The `test` job passes there; `evaluate` skips its live steps unless the `GROQ_API_KEY` secret is set.
 - **Rate limiting is a simple fixed-window counter** keyed on `request.client.host` — spoofable behind a proxy that doesn't set a trusted `X-Forwarded-For`, and allows a burst near the window boundary. Pre-existing, unchanged in this pass.
 - **Embedding model** (`bge-small-en-v1.5`) and **sparse model** (BM25) are unchanged — a larger dense model or a neural sparse model (SPLADE) remain open, unevaluated options.
 
@@ -552,7 +675,7 @@ ecommerce-rag-engine/
 
 In the order the measured evidence in this README actually supports:
 
-1. **Catalog stage 250** — ingest + evaluate + compare against the 100-product numbers above before deciding whether to continue to 500/1000.
+1. **Retrieval benchmark on WANDS** using its 480 queries and human relevance judgments.
 2. **Filtering scalability**: benchmark payload indexes and automatic constraint extraction on larger catalogs. Explicit price, stock, rating, category, and brand filters are implemented.
 3. **Reranking benchmark** (Part 11) — only after a filtering-capable, larger-catalog baseline exists, per the spec's own "benchmark before adopting" rule; this pass's `by_level` breakdown (e.g. `attribute_based` MRR at 0.75) is exactly the kind of signal that should decide whether reranking is worth its added latency.
 4. **Query understanding** (Part 13) — only after retrieval quality is stably measurable at a larger scale, which now applies.

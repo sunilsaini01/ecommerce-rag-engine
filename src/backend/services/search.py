@@ -87,9 +87,14 @@ class ProductSearchService:
         the IDF modifier answers normally but ranks incorrectly."""
         if self._schema_verified:
             return
-        require_compatible(
-            settings.COLLECTION_NAME, await self.client.get_collection(settings.COLLECTION_NAME),
-        )
+        info = await self.client.get_collection(settings.COLLECTION_NAME)
+        require_compatible(settings.COLLECTION_NAME, info)
+        marker = (getattr(info.config, "metadata", None) or {}).get("ingestion") or {}
+        if marker and (marker.get("scope") != "full" or marker.get("status") != "complete"):
+            logger.warning(
+                f"Collection '{settings.COLLECTION_NAME}' does not hold a complete catalog "
+                f"(dataset={marker.get('dataset')}, scope={marker.get('scope')}, status={marker.get('status')})."
+            )
         self._schema_verified = True
 
     # ── Vector Generation ─────────────────────────────────

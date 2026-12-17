@@ -12,6 +12,8 @@ import pytest
 from fakeredis import aioredis as fake_aioredis
 
 from src.backend.services.cache import CacheService
+from src.backend.services.context_builder import SYNTHETIC_PRICE_ANSWER_NOTE
+from src.backend.services.llm import NO_MATCH_MESSAGE
 from src.backend.services.rag_pipeline import run_rag_pipeline
 
 
@@ -168,3 +170,21 @@ class TestRagPipeline:
 
         assert result["source"] == "llm_error"
         cache_service.set.assert_not_called()
+
+    @pytest.mark.parametrize("answer,synthetic,disclosed", [
+        ("The lamp costs $956.99.", True, True),
+        ("The lamp costs 956.99 dollars.", True, True),
+        (NO_MATCH_MESSAGE, True, False),
+        ("The lamp is made of brass.", True, False),
+        ("The lamp costs $956.99.", False, False),
+    ])
+    async def test_generated_prices_are_disclosed_in_the_answer(self, real_cache, answer, synthetic, disclosed):
+        product = {"id": "1", "title": "Lamp", "price": 956.99, "score": 0.9, "price_is_synthetic": synthetic}
+        search_service, _, llm_service = _mock_services(
+            cache_hit=False, search_results=[product], llm_result=(answer, True),
+        )
+        expected = f"{answer}\n\n{SYNTHETIC_PRICE_ANSWER_NOTE}" if disclosed else answer
+        for source in ("llm", "cache"):
+            result = await run_rag_pipeline("lamp", 5, search_service, real_cache, llm_service)
+            assert (result["source"], result["answer"]) == (source, expected)
+            assert result["retrieved_products"][0]["price_is_synthetic"] is synthetic

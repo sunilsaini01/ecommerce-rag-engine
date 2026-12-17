@@ -12,7 +12,7 @@ from config.settings import settings
 from src.backend.main import app
 from src.backend.services.errors import DependencyUnavailable
 from src.backend.services.search import ProductSearchService
-from src.ingestion import ingest
+from src.ingestion import ingest, pipeline
 from src.ingestion.collection import (
     IncompatibleCollectionError,
     dense_vectors_config,
@@ -20,7 +20,7 @@ from src.ingestion.collection import (
     sparse_vectors_config,
 )
 from src.ingestion.embedder import ProductEmbedder
-from tests.helpers import collection_info
+from tests.helpers import collection_info, sample_target
 
 NO_IDF = {"sparse": models.SparseVectorParams()}
 
@@ -59,15 +59,15 @@ def test_each_incompatibility_is_reported(info, expected):
 
 
 def test_new_collection_has_idf_and_is_reusable(qdrant):
-    ingest.ensure_collection(qdrant)
-    ingest.ensure_collection(qdrant)
+    for _ in range(2):
+        pipeline.prepare_collection(qdrant, sample_target(), rebuild=False)
     assert schema_problems(qdrant.get_collection(settings.COLLECTION_NAME)) == []
 
 
 def test_incompatible_collection_is_rejected_without_changes(qdrant):
     create_legacy_collection(qdrant)
     with pytest.raises(IncompatibleCollectionError, match="--enable-idf"):
-        ingest.ensure_collection(qdrant)
+        pipeline.prepare_collection(qdrant, sample_target(), rebuild=False)
     assert qdrant.count(settings.COLLECTION_NAME).count == 1
     assert qdrant.get_collection(settings.COLLECTION_NAME).config.params.sparse_vectors["sparse"].modifier is None
 
