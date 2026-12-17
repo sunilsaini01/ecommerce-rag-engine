@@ -1,7 +1,7 @@
 import os
 import requests
 import streamlit as st
-from components.diagnostics import render_diagnostics
+from components.diagnostics import SYNTHETIC_PRICE_NOTICE, has_synthetic_prices, render_diagnostics
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 BACKEND_API_KEY = os.getenv("BACKEND_API_KEY", "")
@@ -112,6 +112,9 @@ if st.session_state.last_answer:
     }.get(st.session_state.last_source, "")
 
     st.caption(source_badge)
+
+    if has_synthetic_prices(st.session_state.last_products):
+        st.warning(SYNTHETIC_PRICE_NOTICE)
 
     st.markdown(
         f"""

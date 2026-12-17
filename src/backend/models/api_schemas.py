@@ -32,6 +32,9 @@ class ProductAttributes(BaseModel):
     specifications: dict[str, Any] = Field(default_factory=dict)
     colors: list[str] = Field(default_factory=list)
     sizes: list[str] = Field(default_factory=list)
+    # True when the catalog has no real price and the value was generated for
+    # demonstration (WANDS). Never present such a price as a fact.
+    price_is_synthetic: bool = False
 
 
 class SearchQueryRequest(BaseModel):

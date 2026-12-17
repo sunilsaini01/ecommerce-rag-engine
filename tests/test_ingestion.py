@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 from pydantic import ValidationError
 from qdrant_client import QdrantClient, models
@@ -11,6 +10,7 @@ from qdrant_client import QdrantClient, models
 from config.settings import settings
 from src.ingestion import ingest
 from src.ingestion.catalog_generator import generate_catalog
+from tests.helpers import FakeEmbedder
 from src.ingestion.schemas import ProductRecord, validate_catalog
 from src.ingestion.ingest import resolve_point_id
 
@@ -148,13 +148,6 @@ class TestResolvePointId:
             assert resolve_point_id(str(product["id"])) == int(product["id"])
 
 
-class FakeEmbedder:
-    """Deterministic vectors; keeps ingestion tests free of model downloads."""
-
-    def embed_text_chunks(self, texts):
-        return [np.ones(384) for _ in texts], [{"indices": [1], "values": [1.0]} for _ in texts]
-
-
 @pytest.fixture
 def qdrant():
     client = QdrantClient(location=":memory:")
@@ -168,6 +161,7 @@ def run_ingest(monkeypatch, tmp_path, qdrant):
     monkeypatch.setattr(ingest, "ProductEmbedder", FakeEmbedder)
     monkeypatch.setattr(ingest, "get_client", lambda: qdrant)
     monkeypatch.setattr(ingest, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(ingest, "DEFAULT_CACHE_PATH", tmp_path / "cache.sqlite3")
 
     def run(products, *args):
         path = tmp_path / "catalog.json"

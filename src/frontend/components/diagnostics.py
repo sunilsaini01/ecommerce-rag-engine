@@ -1,6 +1,16 @@
 import streamlit as st
 
 
+SYNTHETIC_PRICE_NOTICE = (
+    "⚠️ **Prices are simulated.** This catalog (Wayfair WANDS) contains no prices. "
+    "The amounts shown are generated for demonstration and are not real Wayfair prices."
+)
+
+
+def has_synthetic_prices(products: list[dict]) -> bool:
+    return any(product.get("price_is_synthetic") for product in products)
+
+
 def render_diagnostics(timing: dict, retrieved_products: list[dict]) -> None:
     with st.sidebar:
         st.title("⚙️ Engine Diagnostics")
@@ -46,13 +56,14 @@ def render_diagnostics(timing: dict, retrieved_products: list[dict]) -> None:
             st.info("No products were retrieved.")
         else:
             import pandas as pd
+            price_label = "Simulated price ($)" if has_synthetic_prices(retrieved_products) else "Price ($)"
             rows = []
             for rank, product in enumerate(retrieved_products, start=1):
                 rows.append({
                     "Rank": rank,
                     "Title": product.get("title", ""),
                     "Category": product.get("category", ""),
-                    "Price ($)": product.get("price", 0.0),
+                    price_label: product.get("price", 0.0),
                     "RRF Score": round(product.get("rrf_score", 0.0), 6),
                 })
             df = pd.DataFrame(rows)

@@ -15,7 +15,7 @@ from loguru import logger
 from src.backend.services.search import ProductSearchService
 from src.backend.services.cache import CacheService, encode_cached_response
 from src.backend.services.llm import GenerationResult, LLMService, NO_MATCH_MESSAGE
-from src.backend.services.context_builder import build_context
+from src.backend.services.context_builder import build_context, disclose_synthetic_prices
 from src.backend.models.api_schemas import ProductAttributes, ProductFilters
 from src.backend.observability.tracing import traceable, only_fields
 
@@ -92,6 +92,8 @@ async def run_rag_pipeline(
         *await llm_service.generate_answer(query=query, context=context)
     )
     llm_ms = (time.perf_counter() - llm_start) * 1000
+    if generation_ok:
+        answer = disclose_synthetic_prices(answer, raw_results)
 
     retrieved_products = [
         {
